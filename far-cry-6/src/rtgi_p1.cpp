@@ -1018,7 +1018,8 @@ static void mask_on_barrier(command_list *cl, uint32_t count, const resource *re
 
 static std::atomic<uint32_t> g_resizes{ 0 };
 static void fg_on_finish_present(command_queue *, swapchain *) { fg_after_present(); }
-static void on_destroy_swapchain(swapchain *, bool) { fg_before_resize(); }
+static void rr_on_resize();   // rr.hpp
+static void on_destroy_swapchain(swapchain *, bool) { fg_before_resize(); rr_on_resize(); }
 static void on_init_device(device *dev) { if (dev->get_api() == device_api::d3d12) fg_install(g_dir); }
 static void on_init_swapchain(swapchain *sc, bool resize)
 {

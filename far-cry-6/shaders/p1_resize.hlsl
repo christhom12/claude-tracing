@@ -1,6 +1,7 @@
 // FC6 RTGI: the last step from DLSS's or FSR's output to the screen, when that is smaller than the screen (rr_out_size in src/rr.hpp).
 // A sharp 4x4 bicubic (Catmull-Rom and a little more), on colours squeezed into 0..1 so bright dots don't ring, kept within
-// what the four pixels around show.
+// what the four pixels around show: a little below them for sharpness, never above the brightest (near the top of the squeezed scale
+// a little more is many times as bright: a dot of 12.6 beside pixels of 6.4, at 5120x2160 from 4096x1728).
 
 cbuffer size_cb : register(b0)
 {
@@ -32,5 +33,5 @@ void rr_resize(uint2 p : SV_DispatchThreadID)
 		if (x > 0 && x < 3 && y > 0 && y < 3) { lo = min(lo, c); hi = max(hi, c); }
 	}
 	const float3 room = (hi - lo) * 0.1;
-	g_dst[p] = float4(back(clamp(s / w, max(lo - room, 0), min(hi + room, 0.9999))), 1);
+	g_dst[p] = float4(back(clamp(s / w, max(lo - room, 0), min(hi, 0.9999))), 1);
 }

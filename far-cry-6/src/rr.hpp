@@ -928,8 +928,8 @@ static void rr_on_present(ID3D12Device *dev, ID3D12CommandQueue *q, uint64_t fra
 	}
 	const int backend = g_upscaler.load(), fsr3 = backend == 2 ? g_fsr3.load() : 0;
 	if (g_taa_mode.load() != 4 || rr.dead) return;
-	if (rr.asleep) return;   // a menu without a 3D scene: rr_evaluate wakes us
 	if (g_parked.used && frame % 60 == 0 && vram_tight(0.05 * g_vram_most)) { logf("[rr] Video memory nearly full: the textures kept for the other render size are given back."); rr_drop_parked(frame); }
+	if (rr.asleep) return;   // a menu without a 3D scene: rr_evaluate wakes us
 	if (rr.ready && frame % 60 == 0 && frame > std::max(rr.prev_frame, rr.made_frame) + 300 && vram_tight(0.07 * g_vram_most))
 	{
 		logf("[rr] No 3D scene for a while and the video memory is nearly full (%u of %u MB): ours is given back until there is one.", g_vram_used.load(), g_vram_most.load());
@@ -966,7 +966,7 @@ static void rr_on_present(ID3D12Device *dev, ID3D12CommandQueue *q, uint64_t fra
 	if (g_parked.used && (g_parked.backend != backend || g_parked.fsr3 != fsr3 || g_parked.since + 36000 < frame)) rr_drop_parked(frame);   // (kept for 10 minutes at most)
 	const bool back = g_parked.used && g_parked.w == w && g_parked.h == h && g_parked.ow == ow && g_parked.oh == oh && g_parked.sw == sw && g_parked.sh == sh;
 	rr_set cur;
-	if (rr.ready && rr.w && rr.backend == backend && rr.fsr3 == fsr3 && (back || !vram_tight((rr.w * 260.0 * rr.h + rr.ow * 40.0 * rr.oh) / 1048576)))
+	if (rr.ready && rr.w && rr.backend == backend && rr.fsr3 == fsr3 && (back || !vram_tight((rr.w * 260.0 * rr.h + rr.ow * 40.0 * rr.oh + w * 260.0 * h + ow * 40.0 * oh) / 1048576 + 0.1 * g_vram_most)))
 	{ rr_swap_set(cur); cur.used = true; cur.since = frame; }
 	rr_retire(frame);   // (what was kept above isn't in it)
 	if (back)
@@ -2166,6 +2166,19 @@ static void rr_report()
 	rr.n_water = rr.n_wshape = 0;
 	rr.n_gi = rr.n_gi_bound = rr.n_gi_skip = rr.n_gi_stale = 0;
 	rr.n_cut = rr.n_dive = 0; rr.n_ok = rr.n_reset = rr.n_not_ready = rr.n_no_color = rr.n_size = rr.n_no_depth = rr.n_gb = rr.n_no_cam = rr.n_ngx = 0;
+}
+
+// The game's swap chain is made anew (fullscreen switch, resolution change). All its screen textures are made anew at the new size, often a
+// much larger one (1920x1080 to 5120x2160 is 5.3 times the pixels), while it is in a menu where ours aren't used. Ours for the old size, and
+// the set kept for the other render size, are given back at the next frame (the game waited for its last frames before resizing), and made
+// at the new size when there is a 3D scene again. Keeping them made the switch run out of video memory: the game froze.
+static void rr_on_resize()
+{
+	std::lock_guard<std::mutex> lock(rr.m);
+	const bool had = rr.ready || g_parked.used;
+	rr_drop_parked(0);
+	if (rr.ready) rr_retire(0);
+	if (had) logf("[rr] The game's window changed (fullscreen or resolution): our textures for the old size are given back; new ones come with the next 3D scene.");
 }
 
 static void rr_shutdown()

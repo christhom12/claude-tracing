@@ -1,0 +1,46 @@
+Credits
+
+Mods and modding tools this mod is built on or made to work with
+  ReShade by crosire (Patrick Mours) and contributors - https://reshade.me
+    The whole mod runs as a ReShade add-on, through its add-on API and overlay.
+  RenoDX by clshortfuse (ShortFuse) and contributors - https://github.com/clshortfuse/renodx
+    Not bundled and no code used. FC6 RTGI keeps the game's tonemapper and HDR output, so the RenoDX
+    Far Cry 6 add-on can run alongside it; it was tested that way.
+  OptiScaler's neural rendering builds and contributors - https://github.com/optiscaler/OptiScaler
+    Not bundled and no code used. Their work, and RenoDX's, showed how the model's settings behave.
+
+Libraries
+  NVIDIA DLSS Ray Reconstruction and Super Resolution (NGX SDK) - NVIDIA Corporation
+  NVIDIA Real-time Denoisers (NRD): RELAX and REBLUR - Dmitrii Zhdan, Tim Cheblokov and NVIDIA.
+    NRD's own credits also thank modders Ganesh Mamadapu ("Ganaboy2K", Dark Souls 2: PT / DSLE) and
+    Justin McTavish Avola ("Aeternitae").
+  AMD FidelityFX Super Resolution 3 / 4 and FSR Ray Regeneration (FidelityFX SDK) - Advanced Micro Devices
+  FSR frame generation (FidelityFX SDK) - Advanced Micro Devices
+  DLSS Frame Generation and Reflex (Streamline SDK) - NVIDIA Corporation
+  Dear ImGui - Omar Cornut
+  MathLib - NVIDIA Corporation (MIT; part of NRD, built into the add-on)
+  ShaderMake - NVIDIA Corporation (MIT; builds NRD's shaders)
+
+Tools the mod was built with
+  Microsoft Visual C++ (MSVC), the Windows SDK, Direct3D 12, DXGI and DirectX Raytracing - Microsoft
+  DirectX Shader Compiler (dxc) - Microsoft and contributors (LLVM)
+  Windows Audio Session API (WASAPI) - Microsoft: the cutscene sound delay sits on it
+  CMake - Kitware (builds NRD)
+  Python - Python Software Foundation (the capture and check tools in tools/)
+
+Research the GI and reflections follow
+  ReSTIR GI: Ouyang, Liu, Kettunen, Pharr and Pantaleoni, "ReSTIR GI: Path Resampling for Real-Time
+    Path Tracing" (2021).
+  ReSTIR PT Enhanced: Lin, Kettunen and Wyman, "ReSTIR PT Enhanced: Algorithmic Advances for Faster and More
+    Robust ReSTIR Path Tracing", Proc. ACM Comput. Graph. Interact. Tech. 9(1), 2026,
+    https://doi.org/10.1145/3804494 (CC BY 4.0). Own implementation, adapted to what the game provides; no NVIDIA code.
+  GGX microfacet sampling: Walter, Marschner, Li and Torrance (2007).
+  ReSTIR, the resampling ReSTIR GI and PT build on: Bitterli, Wyman, Pharr, Shirley, Lefohn and Jarosz, "Spatiotemporal
+    Reservoir Resampling for Real-Time Ray Tracing with Dynamic Direct Lighting" (2020).
+  Resampled importance sampling: Talbot, Cline and Egbert (2005).
+  Octahedral direction encoding (sky map): Cigolle, Donow, Evangelakos, Mara, McGuire and Meyer, "A Survey of
+    Efficient Representations for Independent Unit Vectors" (2014).
+  Catmull-Rom splines (the sharp resize): Catmull and Rom (1974).
+  Sound and picture in step (the cutscene sound delay): Recommendation ITU-R BT.1359 (1998).
+
+Far Cry 6 is made by Ubisoft. This mod is not affiliated with or endorsed by Ubisoft, NVIDIA or AMD.

@@ -1,0 +1,18 @@
+# build output
+out/
+*.obj
+*.exp
+*.lib
+*.pdb
+*.addon32
+*.addon64
+# generated shader headers (build.bat / build_shaders.bat make them)
+far-cry-6/src/p1_*_cs.h
+no-mans-sky/src/gen/
+far-cry-3/src/gen/
+# SDKs and ReShade's source: get them yourself (see the READMEs), they aren't ours to share
+third_party/
+*/third_party/
+external/
+# release zips go to GitHub Releases
+*.zip

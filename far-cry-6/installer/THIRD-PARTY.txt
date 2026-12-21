@@ -1,0 +1,30 @@
+Third-party components
+
+NVIDIA DLSS (nvngx_dlssd.dll, nvngx_dlss.dll, NGX SDK)
+  Copyright (c) NVIDIA Corporation. Distributed under the NVIDIA RTX SDKs license, see LICENSE-DLSS.txt.
+  NVIDIA, GeForce RTX and DLSS are trademarks of NVIDIA Corporation.
+
+ReShade 6.8.0 with full add-on support (dxgi.dll, drag-into-bin package only) and its add-on API headers
+  Copyright 2014 Patrick Mours. BSD-3-Clause, see LICENSE-ReShade.txt. https://reshade.me
+
+Dear ImGui declarations (used to call ReShade's overlay)
+  Copyright (c) 2014-2026 Omar Cornut. MIT license.
+
+NVIDIA Real-time Denoisers 4.18 (RELAX and REBLUR, built into fc6_rtgi.addon64)
+  Copyright (c) NVIDIA Corporation. See LICENSE-NRD.txt. https://github.com/NVIDIA-RTX/NRD
+
+AMD FidelityFX SDK 2.4 (amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll, amd_fidelityfx_denoiser_dx12.dll)
+  Copyright (c) Advanced Micro Devices, Inc. See LICENSE-FidelityFX.txt. https://gpuopen.com
+  AMD, FidelityFX and Radeon are trademarks of Advanced Micro Devices, Inc.
+  Also amd_fidelityfx_framegeneration_dx12.dll (FSR frame generation).
+
+NVIDIA Streamline SDK 2.14.16 (sl.*.dll, nvngx_dlssg.dll: DLSS Frame Generation, Reflex)
+  Copyright (c) NVIDIA Corporation. See LICENSE-Streamline*.txt. https://github.com/NVIDIA-RTX/Streamline
+
+MathLib (built into fc6_rtgi.addon64 with NRD)
+  Copyright (c) 2021 NVIDIA Corporation. MIT license, see LICENSE-MathLib.txt. https://github.com/NVIDIA-RTX/MathLib
+
+ShaderMake (used to build NRD's shaders; nothing of it ships)
+  Copyright (c) 2014-2023 NVIDIA Corporation. MIT license, see LICENSE-ShaderMake.txt. https://github.com/NVIDIA-RTX/ShaderMake
+
+Dear ImGui: full license text in LICENSE-ImGui.txt.

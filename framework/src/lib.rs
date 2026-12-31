@@ -6,6 +6,7 @@ pub mod capture;
 mod card;
 #[cfg(windows)]
 pub mod d3d12;
+pub mod compose;
 pub mod denoiser;
 pub mod device;
 pub mod gputest;

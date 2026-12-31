@@ -179,6 +179,7 @@ pub const FLAG_LAMP_SHADOWS: u32 = 2;
 pub const FLAG_AMBIENT: u32 = 4;
 pub const FLAG_WATER: u32 = 8;
 pub const FLAG_CAUSTICS: u32 = 16;
+pub const FLAG_ADDED: u32 = 32;
 
 /// The shader's settings from any source of values: the live ones, or defaults with a preset on top.
 pub fn trace_settings(v: impl Fn(Id) -> f32) -> TraceSettings {

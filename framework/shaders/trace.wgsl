@@ -45,6 +45,7 @@ const LAMP_SHADOWS = 2u;
 const AMBIENT = 4u;
 const WATER = 8u;
 const CAUSTICS = 16u;
+const ADDED = 32u;       // only what a game lacks: what the sun and lamps give the first surface is kept apart
 // Water has a mask of its own, so that rays can pass through it or look for nothing else.
 const SOLID = 1u;
 const WET = 2u;
@@ -56,6 +57,7 @@ const ONE_RAY = 1024.0;
 var<private> seed: u32;
 var<private> first: Hit;
 var<private> first_dist: f32;
+var<private> plain: vec3f;   // that part, without the surface's colour
 fn random() -> f32 {   // PCG
     seed = seed * 747796405u + 2891336453u;
     let w = ((seed >> ((seed >> 28u) + 4u)) ^ seed) * 277803737u;
@@ -326,7 +328,12 @@ fn path(from_pos: vec3f, first_dir: vec3f) -> vec3f {
         if (m.metal < 0.0) { m = Material(m.albedo, 0.05, vec3f(0.0), 0.0); }   // water switched off: a dark mirror
         straight = false;
         let s = surface(m);
-        sum += held(carry * (m.glow + direct(h, s, -dir, inside, takes)), bounce);
+        var here = direct(h, s, -dir, inside, takes);
+        if (bounce == 0u && (f.cfg.flags & ADDED) != 0u) {
+            plain += here * carry / max(s.albedo, vec3f(0.001));
+            here = vec3f(0.0);
+        }
+        sum += held(carry * (m.glow + here), bounce);
         pos = lifted(h);
 
         if (bounce == f.cfg.bounces) {
@@ -410,7 +417,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let p = (vec2f(id.xy) + select(vec2f(random(), random()), vec2f(0.5), f.centred != 0u)) / vec2f(f32(f.width), f32(f.height)) * 2.0 - 1.0;
         sum += path(f.eye, normalize(f.forward + p.x * f.right - p.y * f.up));
     }
-    light[at] += vec4f(sum / f32(f.cfg.rays), 1.0);
+    var weight = 1.0;
+    if ((f.cfg.flags & ADDED) != 0u) { weight = dot(plain, vec3f(0.2126, 0.7152, 0.0722)) / f32(f.cfg.rays); }
+    light[at] += vec4f(sum / f32(f.cfg.rays), weight);
     if (f.centred != 0u) {
         var o: FirstHit;   // the sky: all zero, and clean as it is
         if (first.found) {

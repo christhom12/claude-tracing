@@ -132,14 +132,31 @@ pub struct Scene {
     pub sun: Vec3,
     pub sky: Vec3,
     pub horizon: Vec3,
+    /// A game's own camera, instead of `look_at` and `tan`.
+    pub view: Option<View>,
+}
+/// Where the picture is seen from. `right` and `up` reach from its middle to its edges at a distance of 1 along `forward`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub eye: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub forward: Vec3,
 }
 impl Scene {
     pub fn dark(eye: Vec3, look_at: Vec3) -> Self {
-        Self { things: vec![], lamps: vec![], eye, look_at, tan: 0.5, to_sun: Vec3::Y, sun: Vec3::ZERO, sky: Vec3::ZERO, horizon: Vec3::ZERO }
+        Self { things: vec![], lamps: vec![], eye, look_at, tan: 0.5, to_sun: Vec3::Y, sun: Vec3::ZERO, sky: Vec3::ZERO, horizon: Vec3::ZERO, view: None }
     }
     pub fn with(mut self, mesh: Mesh, m: Material) -> Self {
         self.things.push((mesh, m, Mat4::IDENTITY));
         self
+    }
+    pub fn seen(&self, aspect: f32) -> View {
+        self.view.unwrap_or_else(|| {
+            let forward = (self.look_at - self.eye).normalize();
+            let right = forward.cross(if forward.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y }).normalize();
+            View { eye: self.eye, right: right * self.tan * aspect, up: right.cross(forward) * self.tan, forward }
+        })
     }
     pub fn sky(mut self, c: Vec3) -> Self {
         (self.sky, self.horizon) = (c, c);
@@ -302,7 +319,7 @@ impl Target {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, PartialEq)]
-struct Camera {
+pub(crate) struct Camera {
     eye: Vec3,
     pad0: f32,
     right: Vec3,
@@ -311,6 +328,11 @@ struct Camera {
     pad2: f32,
     forward: Vec3,
     pad3: f32,
+}
+impl Camera {
+    pub(crate) fn of(v: &View) -> Self {
+        Self { eye: v.eye, right: v.right, up: v.up, forward: v.forward, ..Zeroable::zeroed() }
+    }
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -424,9 +446,8 @@ impl Renderer {
     /// Traces one frame. With `denoise` it is cleaned up with the frames before, otherwise added to them.
     /// The lamps and the camera are the scene's of now; its things are those of `world`.
     pub fn frame(&self, world: &World, scene: &Scene, set: &TraceSettings, t: &mut Target, denoise: bool) -> Option<wgpu::SubmissionIndex> {
-        let forward = (scene.look_at - scene.eye).normalize();
-        let right = forward.cross(if forward.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y }).normalize();
-        let camera = Camera { eye: scene.eye, right: right * scene.tan * t.width as f32 / t.height as f32, up: right.cross(forward) * scene.tan, forward, ..Zeroable::zeroed() };
+        let camera = Camera::of(&scene.seen(t.width as f32 / t.height as f32));
+        let forward = camera.forward;
         let with_caustics = world.water_level.is_some() && set.flags & FLAG_CAUSTICS != 0 && set.flags & FLAG_WATER != 0;
         let set = if with_caustics { *set } else { TraceSettings { flags: set.flags & !FLAG_CAUSTICS, ..*set } };
         // SAFETY: twelve plain 4-byte numbers.
@@ -483,6 +504,12 @@ impl Renderer {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
+    /// What the compose pass reads: the light as traced, cleaned up, the first hits, and the camera. None before the first
+    /// denoised frame.
+    pub(crate) fn finished<'a>(&self, t: &'a Target) -> Option<([&'a wgpu::Buffer; 3], Camera)> {
+        let c = Camera { pad0: t.width as f32, pad1: t.height as f32, ..t.before? };
+        Some(([&t.light, &t.filter[t.denoised?], &t.surface[(t.frame as usize + 1) % 2]], c))
+    }
     /// The light at each pixel, denoised if the frame was.
     pub fn read(&self, t: &Target) -> Vec<Vec3> {
         let Some(i) = t.denoised else { return self.read_traced(t) };
@@ -492,6 +519,20 @@ impl Renderer {
     /// The light as traced: a sum, and the number of frames in it.
     pub fn read_traced(&self, t: &Target) -> Vec<Vec3> {
         bytemuck::cast_slice::<u8, [f32; 4]>(&self.read_back(&t.light)).iter().map(|p| vec3(p[0], p[1], p[2]) / p[3]).collect()
+    }
+    /// How far the first hit is at each pixel, 0 for the sky. Only after a denoised frame.
+    pub fn read_distance(&self, t: &Target) -> Vec<f32> {
+        bytemuck::cast_slice::<u8, [f32; 4]>(&self.read_back(&t.surface[(t.frame as usize + 1) % 2])).iter().map(|p| p[0]).collect()
+    }
+    /// A picture's bytes, with `each` per pixel.
+    pub fn read_texture(&self, t: &wgpu::Texture, each: u32) -> Vec<u8> {
+        let (size, row) = (t.size(), (t.width() * each).next_multiple_of(256));
+        let b = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: row as u64 * size.height as u64, usage: U::COPY_DST | U::COPY_SRC, mapped_at_creation: false });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let to = wgpu::TexelCopyBufferInfo { buffer: &b, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } };
+        encoder.copy_texture_to_buffer(t.as_image_copy(), to, size);
+        self.queue.submit([encoder.finish()]);
+        self.read_back(&b).chunks(row as usize).flat_map(|r| &r[..(size.width * each) as usize]).copied().collect()
     }
     /// Empty if the card failed; `fault` says why.
     fn read_back(&self, from: &wgpu::Buffer) -> Vec<u8> {

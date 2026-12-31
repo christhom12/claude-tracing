@@ -42,9 +42,14 @@ pub struct Lamp {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Vertex {
     pos: Vec3,
-    pad0: f32,
-    normal: Vec3,
-    pad1: f32,
+    /// Folded onto an octahedron, 16 bits each way, as `folded` in the shaders.
+    normal: u32,
+}
+fn folded(n: Vec3) -> u32 {
+    let p = glam::vec2(n.x, n.y) / n.abs().element_sum();
+    let q = if n.z >= 0.0 { p } else { (1.0 - glam::vec2(p.y, p.x).abs()) * glam::vec2(1f32.copysign(p.x), 1f32.copysign(p.y)) };
+    let part = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
+    part(q.x) | part(q.y) << 16
 }
 
 #[derive(Default, Clone)]
@@ -53,6 +58,21 @@ pub struct Mesh {
     indices: Vec<u32>,
 }
 impl Mesh {
+    pub fn positions(&self) -> impl Iterator<Item = Vec3> + '_ {
+        self.vertices.iter().map(|v| v.pos)
+    }
+    pub fn normals(&self) -> impl Iterator<Item = Vec3> + '_ {
+        self.vertices.iter().map(|v| {
+            let part = |s: u32| (v.normal >> s) as u16 as i16 as f32 / 32767.0;
+            let (x, y) = (part(0), part(16));
+            let z = 1.0 - x.abs() - y.abs();
+            let t = (-z).max(0.0);
+            vec3(x - t.copysign(x), y - t.copysign(y), z).normalize()
+        })
+    }
+    pub fn indices(&self) -> &[u32] {
+        &self.indices
+    }
     /// Level ground or water made of `n` x `n` squares. `height` gives, for x and z, the height and its slope along both.
     pub fn waves(mut self, c: Vec3, half: f32, n: u32, height: impl Fn(f32, f32) -> Vec3) -> Self {
         let first = self.vertices.len() as u32;
@@ -60,7 +80,7 @@ impl Mesh {
             for k in 0..=n {
                 let (x, z) = (c.x + half * (2.0 * k as f32 / n as f32 - 1.0), c.z + half * (2.0 * i as f32 / n as f32 - 1.0));
                 let h = height(x, z);
-                self.vertices.push(Vertex { pos: vec3(x, c.y + h.x, z), pad0: 0.0, normal: vec3(-h.y, 1.0, -h.z).normalize(), pad1: 0.0 });
+                self.vertices.push(Vertex { pos: vec3(x, c.y + h.x, z), normal: folded(vec3(-h.y, 1.0, -h.z).normalize()) });
             }
         }
         for i in 0..n {
@@ -75,7 +95,7 @@ impl Mesh {
     pub fn quad(mut self, center: Vec3, a: Vec3, b: Vec3) -> Self {
         let first = self.vertices.len() as u32;
         let normal = a.cross(b).normalize();
-        self.vertices.extend([-a - b, a - b, a + b, b - a].map(|o| Vertex { pos: center + o, normal, pad0: 0., pad1: 0. }));
+        self.vertices.extend([-a - b, a - b, a + b, b - a].map(|o| Vertex { pos: center + o, normal: folded(normal) }));
         self.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
         self
     }
@@ -90,7 +110,7 @@ impl Mesh {
             for j in 0..=2 * N {
                 let (t, p) = (i as f32 / N as f32 * std::f32::consts::PI, j as f32 / N as f32 * std::f32::consts::PI);
                 let normal = Vec3::new(t.sin() * p.cos(), t.cos(), t.sin() * p.sin());
-                self.vertices.push(Vertex { pos: c + normal * radius, normal, pad0: 0., pad1: 0. });
+                self.vertices.push(Vertex { pos: c + normal * radius, normal: folded(normal) });
                 if i < N && j < 2 * N {
                     let (a, b) = (first + i * (2 * N + 1) + j, first + (i + 1) * (2 * N + 1) + j);
                     self.indices.extend([a, a + 1, b, a + 1, b + 1, b]);
@@ -199,13 +219,62 @@ pub fn pond() -> Scene {
 /// A scene on the card.
 pub struct World {
     tlas: wgpu::Tlas,
-    // The structures are kept by the tlas; the buffers by the bind groups made from them.
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     objects: wgpu::Buffer,
     materials: wgpu::Buffer,
+    /// Things in it, and room for them.
+    used: usize,
+    most: usize,
     /// The height of the largest water.
     water_level: Option<f32>,
+}
+
+/// A thing in the world: its structure, where its indices and vertices start, its place, its material, its bounds.
+pub(crate) type Placed<'a> = (&'a wgpu::Blas, [u32; 2], Mat4, Material, Option<[Vec3; 2]>);
+impl World {
+    /// With room for `most` things.
+    pub(crate) fn empty(r: &Renderer, most: usize) -> Self {
+        let make = |label, size: usize| r.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: (size * most.max(1)) as u64, usage: U::STORAGE | U::COPY_DST, mapped_at_creation: false });
+        let tlas = r.device.create_tlas(&wgpu::CreateTlasDescriptor {
+            label: Some("world"), max_instances: most.max(1) as u32, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        });
+        let none = r.buffer(&[0; 64], U::STORAGE);
+        Self { tlas, vertices: none.clone(), indices: none, objects: make("objects", 16), materials: make("materials", size_of::<Material>()), used: 0, most, water_level: None }
+    }
+    pub(crate) fn most(&self) -> usize {
+        self.most
+    }
+    /// How many things are in it.
+    pub fn things(&self) -> usize {
+        self.used
+    }
+    /// Everything anew, as games move things in every frame. No more than there is room for.
+    pub(crate) fn fill<'a>(&mut self, r: &Renderer, encoder: &mut wgpu::CommandEncoder, (vertices, indices): (&wgpu::Buffer, &wgpu::Buffer), things: impl Iterator<Item = Placed<'a>>) {
+        let (mut objects, mut materials, mut largest) = (vec![], vec![], 0.0);
+        self.water_level = None;
+        for (i, (blas, [index, vertex], place, material, bounds)) in things.take(self.most).enumerate() {
+            let rows: [f32; 12] = place.transpose().to_cols_array()[..12].try_into().unwrap();
+            let wet = material.metal < 0.0;
+            self.tlas[i] = Some(wgpu::TlasInstance::new(blas, rows, i as u32, if wet { WET } else { SOLID }, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
+            objects.push([index, vertex, i as u32, 0]);
+            materials.push(material);
+            if let Some([lo, hi]) = bounds.filter(|_| wet) {
+                let size = place.transform_vector3(hi - lo);
+                if size.x.abs() * size.z.abs() >= largest {
+                    (largest, self.water_level) = (size.x.abs() * size.z.abs(), Some(place.transform_point3((lo + hi) * 0.5).y));
+                }
+            }
+        }
+        (objects.len()..self.used).for_each(|i| self.tlas[i] = None);
+        self.used = objects.len();
+        if self.used > 0 {
+            r.queue.write_buffer(&self.objects, 0, bytemuck::cast_slice(&objects));
+            r.queue.write_buffer(&self.materials, 0, bytemuck::cast_slice(&materials));
+        }
+        (self.vertices, self.indices) = (vertices.clone(), indices.clone());
+        encoder.build_acceleration_structures([], [&self.tlas]);
+    }
 }
 
 /// The picture's buffers, with what the denoiser keeps from frame to frame.
@@ -293,14 +362,14 @@ impl Renderer {
     pub fn fault(&self) -> Option<String> {
         self.faults.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
-    fn buffer(&self, data: &[u8], usage: U) -> wgpu::Buffer {
+    pub(crate) fn buffer(&self, data: &[u8], usage: U) -> wgpu::Buffer {
         self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: data, usage })
     }
 
     pub fn world(&self, scene: &Scene) -> World {
         let (mut vertices, mut indices, mut objects) = (vec![], vec![], vec![]);
-        for (i, (m, _, _)) in scene.things.iter().enumerate() {
-            objects.push([indices.len() as u32, vertices.len() as u32, i as u32, 0]);
+        for (m, _, _) in &scene.things {
+            objects.push([indices.len() as u32, vertices.len() as u32]);
             vertices.extend_from_slice(&m.vertices);
             indices.extend_from_slice(&m.indices);
         }
@@ -315,11 +384,6 @@ impl Renderer {
         let meshes: Vec<_> = sizes.iter().map(|s| self.device.create_blas(
             &wgpu::CreateBlasDescriptor { label: None, flags, update_mode }, wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![s.clone()] },
         )).collect();
-        let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor { label: None, max_instances: meshes.len() as u32, flags, update_mode });
-        for (i, (blas, thing)) in meshes.iter().zip(&scene.things).enumerate() {
-            let rows: [f32; 12] = thing.2.transpose().to_cols_array()[..12].try_into().unwrap();
-            tlas[i] = Some(wgpu::TlasInstance::new(blas, rows, i as u32, if thing.1.metal < 0.0 { WET } else { SOLID }, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
-        }
         let builds: Vec<_> = meshes.iter().zip(&sizes).zip(&objects).map(|((blas, size), o)| wgpu::BlasBuildEntry {
             blas,
             geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
@@ -328,16 +392,14 @@ impl Renderer {
             }]),
         }).collect();
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.build_acceleration_structures(&builds, [&tlas]);
+        encoder.build_acceleration_structures(&builds, []);
+        let mut world = World::empty(self, meshes.len());
+        world.fill(self, &mut encoder, (&vertex_buffer, &index_buffer), meshes.iter().zip(&scene.things).zip(&objects).map(|((blas, (mesh, material, place)), o)| {
+            let bounds = mesh.vertices.iter().fold([Vec3::MAX, Vec3::MIN], |[l, h], v| [l.min(v.pos), h.max(v.pos)]);
+            (blas, [o[0], o[1]], *place, *material, Some(bounds))
+        }));
         self.queue.submit([encoder.finish()]);
-        let materials: Vec<_> = scene.things.iter().map(|t| t.1).collect();
-        let level = |(m, _, at): &(Mesh, Material, Mat4)| m.vertices.iter().map(|v| at.transform_point3(v.pos).y).sum::<f32>() / m.vertices.len().max(1) as f32;
-        let size = |(m, _, at): &(Mesh, Material, Mat4)| {
-            let (lo, hi) = m.vertices.iter().map(|v| at.transform_point3(v.pos)).fold((Vec3::MAX, Vec3::MIN), |(l, h), p| (l.min(p), h.max(p)));
-            (hi.x - lo.x) * (hi.z - lo.z)
-        };
-        let water_level = scene.things.iter().filter(|t| t.1.metal < 0.0).max_by(|a, b| size(a).total_cmp(&size(b))).map(level);
-        World { water_level, tlas, vertices: vertex_buffer, indices: index_buffer, objects: self.buffer(bytemuck::cast_slice(&objects), U::STORAGE), materials: self.buffer(bytemuck::cast_slice(&materials), U::STORAGE) }
+        world
     }
 
     /// Without `denoiser` its buffers stay tiny: they are most of the memory.
@@ -348,7 +410,7 @@ impl Renderer {
         Target { width, height, light: make(n * PIXEL[0]), surface: two(PIXEL[1]), history: two(PIXEL[2]), filter: two(PIXEL[3]), frame: 0, before: None, denoised: None }
     }
     /// `numbers`: the bindings the pass uses. It may only be given those.
-    fn group(&self, pipeline: &wgpu::ComputePipeline, numbers: &[u32], resources: &[wgpu::BindingResource]) -> wgpu::BindGroup {
+    pub(crate) fn group(&self, pipeline: &wgpu::ComputePipeline, numbers: &[u32], resources: &[wgpu::BindingResource]) -> wgpu::BindGroup {
         let entries: Vec<_> = numbers.iter().map(|&n| wgpu::BindGroupEntry { binding: n, resource: resources[n as usize].clone() }).collect();
         self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries: &entries })
     }

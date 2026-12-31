@@ -10,7 +10,9 @@ pub mod denoiser;
 pub mod device;
 pub mod gputest;
 pub mod guard;
+pub mod gather;
 pub mod hardware;
+pub mod import;
 pub mod inputs;
 #[cfg(windows)]
 pub mod hook;

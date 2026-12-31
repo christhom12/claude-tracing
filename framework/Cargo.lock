@@ -341,8 +341,10 @@ dependencies = [
  "bytemuck",
  "claude-tracing",
  "glam",
+ "half",
  "image",
  "naga",
+ "wgpu",
  "windows",
 ]
 

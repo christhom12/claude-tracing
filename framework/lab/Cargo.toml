@@ -17,6 +17,8 @@ path = "src/main.rs"
 ash = "0.38"
 bytemuck = { version = "1", features = ["derive"] }
 claude-tracing = { path = ".." }
+half = "2"
+wgpu = { version = "31", default-features = false }
 glam = { version = "0.30", features = ["bytemuck"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 naga = { version = "31", features = ["wgsl-in", "hlsl-out", "spv-out"] }

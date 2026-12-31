@@ -19,7 +19,7 @@ struct Frame {
     sky: vec3f, water: u32,         // overhead; whether there is any water
     horizon: vec3f, pad3: f32,
 }
-struct Vertex { pos: vec3f, pad0: f32, normal: vec3f, pad1: f32 }
+struct Vertex { pos: vec3f, normal: u32 }   // the normal folded; 0x80008000: it has none
 struct Object { first_index: u32, first_vertex: u32, material: u32, pad: u32 }
 struct Material { albedo: vec3f, roughness: f32, glow: vec3f, metal: f32 }   // water: metal is -1, glow what a metre takes away
 struct FirstHit { dist: f32, normal: u32, albedo_roughness: u32, glow: u32 }   // unpacked in denoise.wgsl
@@ -79,6 +79,14 @@ fn over_surface(n: vec3f) -> vec3f {   // by the cosine to the normal
     return frame_of(n) * vec3f(sqrt(r) * vec2f(cos(a), sin(a)), sqrt(1.0 - r));
 }
 
+fn unfold(v: u32) -> vec3f {
+    let p = unpack2x16snorm(v);
+    var n = vec3f(p, 1.0 - abs(p.x) - abs(p.y));
+    let t = max(-n.z, 0.0);
+    n.x -= select(-t, t, n.x >= 0.0);
+    n.y -= select(-t, t, n.y >= 0.0);
+    return normalize(n);
+}
 struct Hit { found: bool, pos: vec3f, normal: vec3f, flat_normal: vec3f, material: u32 }
 
 fn blocked(from_pos: vec3f, dir: vec3f, dist: f32) -> bool {
@@ -105,7 +113,11 @@ fn trace(from_pos: vec3f, dir: vec3f, what: u32) -> Hit {
     let turn = transpose(mat3x3f(m[0], m[1], m[2]));
     h.found = true;
     h.flat_normal = normalize(turn * cross(b.pos - a.pos, c.pos - a.pos));
-    h.normal = normalize(turn * (a.normal * w.x + b.normal * w.y + c.normal * w.z));
+    h.normal = h.flat_normal;
+    if (a.normal != 0x80008000u) {
+        let n = turn * (unfold(a.normal) * w.x + unfold(b.normal) * w.y + unfold(c.normal) * w.z);
+        if (dot(n, n) > 1e-12) { h.normal = normalize(n); }
+    }
     if (dot(h.flat_normal, dir) > 0.0) { h.flat_normal = -h.flat_normal; }
     if (dot(h.normal, h.flat_normal) < 0.0) { h.normal = -h.normal; }
     h.pos = i.object_to_world * vec4f(a.pos * w.x + b.pos * w.y + c.pos * w.z, 1.0);

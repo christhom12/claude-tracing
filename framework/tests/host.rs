@@ -1,122 +1,12 @@
 //! Runs the whole add-on against a stand-in for ReShade: objects with virtual tables like ReShade's, the exported
 //! functions, and one made-up frame. What this can't show is whether the real ReShade and a real game agree.
-use claude_tracing::reshade::{BufferRange, Exports, InputElement, Obj, PipelineSubobject, ResourceDesc, ShaderDesc, TableCopy, TableUpdate, event, kind, stage, usage};
+use claude_tracing::reshade::{BufferRange, InputElement, Obj, PipelineSubobject, ResourceDesc, ShaderDesc, TableCopy, TableUpdate, event, kind, stage, usage};
 use claude_tracing::{capture::crc32, settings, start};
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::c_void;
 use std::ptr::null;
-
-thread_local! {
-    static EVENTS: RefCell<HashMap<u32, *const c_void>> = RefCell::default();
-    static INI: RefCell<HashMap<String, String>> = RefCell::default();
-    static WINDOW: std::cell::Cell<Option<extern "C" fn(Obj)>> = const { std::cell::Cell::new(None) };
-    static SHOWN: RefCell<Vec<String>> = RefCell::default();
-    static SIZE: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((5120, 2160)) };
-    static PRESS: RefCell<String> = RefCell::default();
-    static KEY: RefCell<u32> = const { RefCell::new(0) };
-}
-fn s(p: *const c_char) -> String {
-    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
-}
-
-#[repr(C)]
-struct Mock {
-    table: *const *const c_void,
-    private: u64,
-    device: Obj,
-}
-extern "system" fn get_private(o: Obj, _: *const u8, v: *mut u64) {
-    unsafe { *v = (*o.0.cast::<Mock>()).private }
-}
-extern "system" fn set_private(o: Obj, _: *const u8, v: u64) {
-    unsafe { (*o.0.cast::<Mock>()).private = v }
-}
-extern "system" fn get_device(o: Obj) -> Obj {
-    unsafe { (*o.0.cast::<Mock>()).device }
-}
-extern "system" fn vulkan(_: Obj) -> u32 {
-    0x20000
-}
-extern "system" fn property(_: Obj, what: u32, to: *mut u32) -> bool {
-    unsafe { *to = if what == 3 { 0x10de } else { 0x2c02 } }
-    true
-}
-extern "system" fn size(_: Obj, w: *mut u32, h: *mut u32) {
-    unsafe { (*w, *h) = SIZE.get() }
-}
-extern "system" fn key(_: Obj, k: u32) -> bool {
-    KEY.with_borrow(|x| *x == k)
-}
-extern "system" fn wrong_slot() {
-    panic!("a method the add-on shouldn't call");
-}
-fn object(slots: &[(usize, *const c_void)], device: Obj) -> Obj {
-    let mut table = vec![wrong_slot as extern "system" fn() as *const c_void; 81];
-    table[1] = get_private as extern "system" fn(_, _, _) as _;
-    table[2] = set_private as extern "system" fn(_, _, _) as _;
-    table[3] = get_device as extern "system" fn(_) -> _ as _;
-    slots.iter().for_each(|&(i, f)| table[i] = f);
-    Obj(Box::into_raw(Box::new(Mock { table: table.leak().as_ptr(), private: 0, device })).cast())
-}
-
-extern "C" fn register(_: *mut c_void, version: u32) -> bool {
-    version == 20
-}
-extern "C" fn unregister(_: *mut c_void) {}
-extern "C" fn on_event(ev: u32, f: *const c_void) {
-    assert!(EVENTS.with_borrow_mut(|e| e.insert(ev, f)).is_none());
-}
-extern "C" fn overlay(_: *const c_char, f: extern "C" fn(Obj)) {
-    WINDOW.set(Some(f));
-}
-extern "C" fn get_config(_: *mut c_void, _: *mut c_void, section: *const c_char, k: *const c_char, to: *mut c_char, n: *mut usize) -> bool {
-    assert_eq!(s(section), "CLAUDETRACING");
-    INI.with_borrow(|i| i.get(&s(k)).is_some_and(|v| unsafe {
-        assert!(v.len() < *n);
-        to.copy_from_nonoverlapping(v.as_ptr().cast(), v.len());
-        *to.add(v.len()) = 0;
-        true
-    }))
-}
-extern "C" fn set_config(_: *mut c_void, _: *mut c_void, _: *const c_char, k: *const c_char, v: *const c_char) {
-    INI.with_borrow_mut(|i| i.insert(s(k), s(v)));
-}
-extern "C" fn text(t: *const c_char, _: *const c_char) {
-    SHOWN.with_borrow_mut(|x| x.push(s(t)));
-}
-extern "C" fn button(label: *const c_char, _: *const f32) -> bool {
-    PRESS.with_borrow(|p| !p.is_empty() && s(label) == *p)
-}
-extern "C" fn no() -> bool {
-    false
-}
-extern "C" fn yes() -> bool {
-    true
-}
-extern "C" fn slide_int(label: *const c_char, v: *mut i32, _: i32, hi: i32, _: *const c_char, _: i32) -> bool {
-    let bounces = s(label) == "Bounces";
-    if bounces {
-        unsafe { *v = hi }
-    }
-    bounces
-}
-extern "C" fn imgui(version: u32) -> *const *const c_void {
-    assert_eq!(version, 19250);
-    let mut t = vec![no as extern "C" fn() -> bool as *const c_void; 421];
-    t[103] = text as extern "C" fn(_, _) as _;
-    t[111] = button as extern "C" fn(_, _) -> _ as _;
-    t[149] = slide_int as extern "C" fn(_, _, _, _, _, _) -> _ as _;
-    t[188] = yes as extern "C" fn() -> bool as _;
-    t.leak().as_ptr()
-}
-
-macro_rules! send {
-    ($ev:ident, ($($t:ty),*) $(-> $r:ty)?, $($a:expr),*) => {{
-        let f = EVENTS.with_borrow(|e| e[&event::$ev]);
-        unsafe { std::mem::transmute::<*const c_void, extern "C" fn($($t),*) $(-> $r)?>(f)($($a),*) }
-    }};
-}
+#[macro_use]
+mod stand_in;
+use stand_in::*;
 
 #[test]
 fn a_whole_session() {
@@ -127,7 +17,7 @@ fn a_whole_session() {
     // The last start ended in a crash while the game made its device: ray tracing in it stays off this time.
     INI.with_borrow_mut(|i| i.insert("RtDevice".into(), "1".into()));
     std::fs::write(dir.join("claudetracing_starting.txt"), "the start with ray tracing in its device").unwrap();
-    let exports = Exports { register_addon: register, unregister_addon: unregister, register_event: on_event, register_overlay: overlay, get_config, set_config, imgui_table: imgui };
+    let exports = exports();
     assert!(start(std::ptr::null_mut(), exports, dir.clone(), "RDR2.exe"));
     assert_eq!(INI.with_borrow(|i| i["RtDevice"].clone()), "0");
     assert!(!dir.join("claudetracing_starting.txt").exists());
@@ -260,13 +150,13 @@ fn a_whole_session() {
     WINDOW.get().unwrap()(runtime);
     SHOWN.with_borrow(|t| {
         assert!(t.iter().any(|t| t.contains("profile: Red Dead Redemption 2")) && t.iter().any(|t| t.starts_with("Story mode only")), "{t:?}");
-        assert!(t.iter().any(|t| t.contains("aren't connected to the game yet")));
+        assert!(t.iter().any(|t| t.contains("Greyed settings do nothing yet")));
     });
     assert_eq!(INI.with_borrow(|i| i["Bounces"].clone()), "16");
     assert_eq!(settings::get(settings::Id::Bounces), 16.0);
 
     // The graphics test, by its button: right answers, a report, and nothing of it counted as the game's.
-    SIZE.set((160, 90));
+    SIZE_SHOWN.set((160, 90));
     frame();
     PRESS.with_borrow_mut(|p| *p = "Test the graphics card".into());
     WINDOW.get().unwrap()(runtime);
@@ -341,7 +231,7 @@ fn a_start_with_ray_tracing_is_watched() {
     let dir = std::env::temp_dir().join(format!("claudetracing-watched-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     INI.with_borrow_mut(|i| i.insert("RtDevice".into(), "1".into()));
-    let exports = Exports { register_addon: register, unregister_addon: unregister, register_event: on_event, register_overlay: overlay, get_config, set_config, imgui_table: imgui };
+    let exports = exports();
     assert!(start(std::ptr::null_mut(), exports, dir.clone(), "RDR2.exe"));
     let note = dir.join("claudetracing_starting.txt");
     assert!(note.exists());

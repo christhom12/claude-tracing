@@ -162,3 +162,35 @@ impl Game {
     }
 }
 
+
+/// A depth buffer with these values.
+pub fn depth_texture(lab: &Lab, values: &[f32]) -> wgpu::Texture {
+    let from = texture(lab, F::R32Float, bytemuck::cast_slice(values), T::TEXTURE_BINDING);
+    let size = from.size();
+    let to = lab.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("the game's depth"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: F::Depth32Float, usage: T::RENDER_ATTACHMENT | T::TEXTURE_BINDING, view_formats: &[], texture_binding_view_dimension: None,
+    });
+    const CODE: &str = "@group(0) @binding(0) var from_: texture_2d<f32>;
+        @vertex fn v(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0); }
+        @fragment fn f(@builtin(position) p: vec4f) -> @builtin(frag_depth) f32 { return textureLoad(from_, vec2i(p.xy), 0).x; }";
+    let module = lab.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(CODE.into()) });
+    let pipeline = lab.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None, layout: None, cache: None, multiview_mask: None, primitive: Default::default(), multisample: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState { format: F::Depth32Float, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+        vertex: wgpu::VertexState { module: &module, entry_point: Some("v"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("f"), compilation_options: Default::default(), targets: &[] }),
+    });
+    let view = from.create_view(&Default::default());
+    let group = lab.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }] });
+    let onto = to.create_view(&Default::default());
+    let mut e = lab.device.create_command_encoder(&Default::default());
+    {
+        let ops = Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store });
+        let mut pass = e.begin_render_pass(&wgpu::RenderPassDescriptor { depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &onto, depth_ops: ops, stencil_ops: None }), ..Default::default() });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    lab.queue.submit([e.finish()]);
+    to
+}

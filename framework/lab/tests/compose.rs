@@ -42,7 +42,14 @@ fn composed(world: &Scene, seen: &Scene, picture: &[Vec3], how: impl Fn(&mut How
     };
     run(&mut c, &color);
     let out = LAB.read_texture(&color, 8);
-    run(&mut c, &color); // the count comes with the next frame
+    // The count comes with the next frame, or later: the device is shared, and another test may be the one that is told.
+    for _ in 0..20 {
+        run(&mut c, &color);
+        if c.matches.is_some() {
+            break;
+        }
+        std::thread::yield_now();
+    }
     assert_eq!(LAB.fault(), None);
     (from_halves(&out), c.matches.expect("a count"))
 }

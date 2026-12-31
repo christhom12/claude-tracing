@@ -9,7 +9,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 /// The standard hash resists attackers, which costs more than everything else here. These keys are the game's own.
 #[derive(Default)]
-struct Quick(u64);
+pub struct Quick(u64);
 impl Quick {
     fn mix(&mut self, v: u64) {
         self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
@@ -36,7 +36,8 @@ impl Hasher for Quick {
         self.mix(v);
     }
 }
-type Map<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
+/// For keys that are the game's own handles.
+pub type Map<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
 
 pub type Matrix = [[f32; 4]; 3];
 

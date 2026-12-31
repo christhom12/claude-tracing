@@ -41,6 +41,7 @@ macro_rules! options {
 }
 use Kind::*;
 
+pub const SHOW: &[&str] = &["On", "Left half off", "Light only", "Agreement"];
 pub const DENOISERS: &[&str] = &["Automatic", "RELAX", "REBLUR", "DLSS Ray Reconstruction", "FSR Ray Regeneration", "Off"];
 
 options! {
@@ -48,21 +49,33 @@ options! {
         RtDevice Check, "Ray tracing in the game's device (from the next start)", 0, 0, 1, "", "Only for Vulkan: asks for ray tracing while the game makes its device. If the driver refuses, the game gets exactly what it asked for. Direct3D 12 doesn't need this.";
         SafeSeconds Int, "Safe test: seconds per feature", 5, 1, 30, "%d s", "Longer gives steadier numbers. Stand still, away from people and animals.";
     }
-    "Ray tracing" false {
-        RayTracing Check, "Ray tracing", 0, 0, 1, "", "Everything below, on or off at once, to compare with the game's own picture.";
+    "Traced light (preview)" true {
+        RayTracing Check, "Traced light in the finished picture", 0, 0, 1, "", "Sky light that is blocked and light that comes back from things, traced through the world. It changes the finished picture, so menus and maps are changed too: a preview until the right place inside the game's frame is known.";
+        LiveReady Check, "Get ready for it (from the next start)", 0, 0, 1, "", "Follows what the game's draws read, and on Vulkan lets the game's meshes be copied. Needed for the traced light. On Vulkan also tick \"Ray tracing in the game's device\".";
+        Show List(SHOW), "Show", 0, 0, 3, "", "Light only: grey is no change. Agreement: green where the world for rays is what the game shows, red where something is missing in it; there the picture is left alone.";
+        Strength Float, "Strength", 1, 0, 1, "%.2f", "0: the game's own picture.";
+        CompareKey Key, "Key: on and off", 0x77, 0x70, 0x7B, "", "To compare.";
+        SunHeight Float, "Sun: height", 45, 0, 90, "%.0f degrees", "Set by hand for now: as high as the game's sun.";
+        SunAround Float, "Sun: direction", 0, 0, 360, "%.0f degrees", "Turn it until traced shadows in \"Light only\" fall as the game's do.";
+        SunPart Float, "Sun compared with the sky", 3, 0, 20, "%.1f", "How many times brighter the sun lights the ground than the sky does. 0 when it is hidden.";
+        WorldDistance Float, "World up to", 500, 50, 5000, "%.0f m", "Things further away are not kept for rays. Less saves video memory.";
+    }
+    "Ray tracing" true {
         RaysPerPixel Int, "Rays per pixel", 1, 1, 16, "%d", "Paths started at each pixel. Cost rises in step with it.";
         Bounces Int, "Bounces", 1, 0, 16, "%d", "How often light is followed from surface to surface. 0: direct light only. Path tracing: 8 or more.";
         RayDistance Float, "Ray distance", 500, 10, 5000, "%.0f m", "How far a ray looks before it takes the sky.";
         RenderScale Float, "Resolution of the traced light", 0.5, 0.25, 1, "%.2f", "Of the game's render resolution.";
         Firefly Float, "Limit for bright dots", 10, 0, 100, "%.0f", "Bounce light brighter than this is held back. 0: no limit (exact, but noisy).";
     }
-    "Sun and lamps" false {
+    "Sun" true {
         SunShadows Check, "Sun and moon shadows", 1, 0, 1, "", "One ray to a random point of the sun's disc: sharp where things touch, soft further away.";
         SunSize Float, "Size of the sun", 0.53, 0, 5, "%.2f degrees", "0.53 is the real one. Larger: softer shadows.";
+    }
+    "Lamps" false {
         LampShadows Check, "Lamp shadows", 1, 0, 1, "", "Lanterns, fires and windows.";
         LampCandidates Int, "Lamps looked at per ray", 8, 1, 32, "%d", "Of all lamps, fires and flashes this many are weighed, and a shadow ray goes to the one that matters most there. More: less noise in towns at night.";
     }
-    "Bounce light" false {
+    "Bounce light" true {
         GiStrength Float, "Strength", 1, 0, 2, "%.2f", "1 is physically right. 0 keeps the game's own.";
         Ambient Check, "The game's ambient at the last bounce", 1, 0, 1, "", "Stands in for the bounces that aren't traced. Off for path tracing.";
         AoDistance Float, "Occlusion distance", 2, 0.1, 20, "%.1f m", "How far things darken that ambient light.";

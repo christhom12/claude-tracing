@@ -75,7 +75,7 @@ pub enum Role {
     ScreenSpaceCandidate,
 }
 
-pub type Resources = HashMap<u64, ResourceDesc>;
+pub type Resources = crate::world::Map<u64, ResourceDesc>;
 
 /// What each pass seems to be. `screen` is the back buffer's size.
 pub fn roles(passes: &[Pass], res: &Resources, screen: (u32, u32)) -> Vec<Option<Role>> {
@@ -301,7 +301,7 @@ mod tests {
     fn roles_do_not_depend_on_formats() {
         for color_format in [26, 10, 28] {
             let tex = |k, w, h, d| ResourceDesc::texture(k, w, h, d, color_format, usage::RENDER_TARGET);
-            let res = Resources::from([(1, tex(3, 2560, 1080, 1)), (2, tex(3, 2560, 1080, 1)), (3, tex(3, 4096, 4096, 1)), (4, tex(4, 160, 68, 128)), (5, tex(3, 5120, 2160, 1)), (6, tex(3, 1280, 540, 1))]);
+            let res = Resources::from_iter([(1, tex(3, 2560, 1080, 1)), (2, tex(3, 2560, 1080, 1)), (3, tex(3, 4096, 4096, 1)), (4, tex(4, 160, 68, 128)), (5, tex(3, 5120, 2160, 1)), (6, tex(3, 1280, 540, 1))]);
             let passes = [
                 Pass { depth: Some(3), draws: 9, triangles: 900, ..Default::default() },
                 Pass { color: vec![1], depth: Some(2), draws: 50, triangles: 9000, ..Default::default() },

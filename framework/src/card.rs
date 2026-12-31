@@ -1,5 +1,7 @@
 //! The renderer inside a running game: put on the game's device when asked for, one step of work per frame, gone when done.
 //! A fault in it ends its own work, not the game, and is written to the log.
+use crate::import;
+use crate::live::{Live, Now, Wish};
 use crate::memory::Usage;
 use crate::render::{Renderer, Scene, Target, World};
 use crate::reshade::{GraphicsApi, Obj};
@@ -101,6 +103,18 @@ pub fn status() -> (Option<f32>, String) {
     with(|c| (match &c.state { State::Idle => None, State::Asked(_) => Some(0.0), State::Testing(t) => Some(t.1.progress()), State::Trying(l) => Some(l.trial.progress()) }, c.said.clone()))
 }
 
+static STAND_IN: Mutex<Option<(Renderer, String)>> = Mutex::new(None);
+pub fn stand_in(r: Renderer, name: String) {
+    *STAND_IN.lock().unwrap_or_else(|e| e.into_inner()) = Some((r, name));
+}
+/// For the traced light: only on the game's own device, since it uses the game's own things.
+fn game_renderer(device: Obj, queue: Obj, dir: &Path) -> Result<(Renderer, String), String> {
+    match STAND_IN.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        Some(r) => Ok(r),
+        None if cfg!(windows) => renderer(device, queue, dir),
+        None => Err("there is no game here".into()),
+    }
+}
 #[cfg(windows)]
 fn renderer(device: Obj, queue: Obj, dir: &Path) -> Result<(Renderer, String), String> {
     use ash::vk::Handle;
@@ -127,6 +141,115 @@ fn renderer(device: Obj, queue: Obj, dir: &Path) -> Result<(Renderer, String), S
 fn renderer(_: Obj, _: Obj, _: &Path) -> Result<(Renderer, String), String> {
     let _ = GraphicsApi::Other;
     crate::device::own(false, false, None)
+}
+
+/// The traced light in the game's picture.
+struct Running {
+    r: Renderer,
+    live: Live,
+    card: String,
+    /// Frames that must still go well before a crash is no longer blamed on this.
+    unsure: u32,
+    guard: Guard,
+    textures: [u64; 2],
+}
+static LIVE: Mutex<Option<Box<Running>>> = Mutex::new(None);
+fn live() -> std::sync::MutexGuard<'static, Option<Box<Running>>> {
+    LIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// The game's texture by its handle, with its size and format.
+#[derive(Clone, Copy, Debug)]
+pub struct Texture {
+    pub raw: u64,
+    pub size: (u32, u32),
+    pub format: wgpu::TextureFormat,
+}
+/// Makes the renderer for the traced light. The error says why it can't be.
+pub fn live_start(device: Obj, queue: Obj, dir: &Path) -> Result<String, String> {
+    if with(|c| !matches!(c.state, State::Idle)) {
+        return Err("a test is running".into());
+    }
+    let guard = Guard::new(dir, TEST);
+    if !guard.begin("the first frames of the traced light") {
+        return Err("the add-on's folder can't be written to".into());
+    }
+    match own(|| game_renderer(device, queue, dir).map(|(r, card)| (Live::new(&r), r, card))) {
+        Some(Ok((l, r, card))) if r.fault().is_none() => {
+            *live() = Some(Box::new(Running { r, live: l, card: card.clone(), unsure: 100, guard, textures: [0; 2] }));
+            Ok(card)
+        }
+        other => {
+            guard.end();
+            Err(match other {
+                Some(Err(e)) => e,
+                Some(Ok((_, r, _))) => r.fault().unwrap_or_default(),
+                None => "the renderer gave up".into(),
+            })
+        }
+    }
+}
+/// Is a test asked for or running? The traced light makes room for it.
+pub fn testing() -> bool {
+    with(|c| !matches!(c.state, State::Idle))
+}
+pub fn live_runs() -> bool {
+    live().is_some()
+}
+pub fn live_text() -> Option<String> {
+    live().as_ref().map(|l| format!("{}: {}", l.card, l.live.text()))
+}
+pub fn live_bytes() -> u64 {
+    live().as_ref().map_or(0, |l| l.live.bytes())
+}
+/// Everything of it goes, also from video memory.
+pub fn live_stop() {
+    if let Some(l) = live().take() {
+        l.guard.end();
+        own(|| {
+            l.r.wait();
+            drop(l);
+        });
+    }
+}
+/// One frame. `now` is made from the two textures; `alive`: does the game still have this buffer? An error ends it.
+///
+/// # Safety
+/// The textures are as `import::texture` wants them, and the queue is free to use.
+pub unsafe fn live_frame(picture: Texture, depth: Texture, wish: &Wish, alive: impl Fn(u64) -> bool, now: impl for<'a> FnOnce(&'a wgpu::Texture, &'a wgpu::Texture) -> Now<'a>) -> Result<bool, String> {
+    let mut guard = live();
+    let Some(l) = guard.as_mut() else { return Ok(false) };
+    let done = own(|| unsafe {
+        let p = import::texture(&l.r, picture.raw, picture.size, picture.format).ok_or("the picture's format can't be used")?;
+        let d = import::texture(&l.r, depth.raw, depth.size, depth.format).ok_or("the depth's format can't be used")?;
+        l.textures = [picture.raw, depth.raw];
+        let mut n = now(&p, &d);
+        n.seen.retain(|s| alive(s.mesh.index_buffer) && alive(s.mesh.vertex_buffer));
+        let done = l.live.frame(&l.r, n, wish);
+        l.r.fault().map_or(Ok(done), Err)
+    });
+    if l.unsure > 0 {
+        l.unsure -= 1;
+        if l.unsure == 0 {
+            l.guard.end();
+        }
+    }
+    done.unwrap_or(Err("the renderer gave up".into()))
+}
+/// The game destroys something of its own: work that uses it ends first.
+pub fn goes(raw: u64, buffer: bool) {
+    if ours() {
+        return;
+    }
+    if let Some(l) = live().as_mut() {
+        own(|| {
+            if l.textures.contains(&raw) {
+                l.r.wait();
+                l.textures = [0; 2];
+            } else if buffer {
+                l.live.buffer_goes(&l.r, raw);
+            }
+        });
+    }
 }
 
 /// Called while the game presents, when its queue is free to use. `size`: of the traced light. Returns lines for the log.
@@ -201,6 +324,7 @@ pub fn frame(device: Obj, queue: Obj, size: (u32, u32), usage: &Usage, about: im
 
 /// The game's device goes: everything of ours on it goes first.
 pub fn device_gone(dir: &Path) {
+    live_stop();
     let state = with(|c| std::mem::take(&mut c.state));
     if !matches!(state, State::Idle | State::Asked(_)) {
         own(|| drop(state));

@@ -15,10 +15,13 @@ In this order; each step only makes sense when the one before went well. Story m
 4. The memory comparison of section 1.
 5. Tick "Ray tracing in the game's device", start the game again. If that crashes, the next start switches it off itself.
 6. "Test the graphics card", then, standing still, "Whole safe test". `claudetracing_safetest.txt`.
-7. The same with Direct3D 12, and with RenoDX.
+7. The traced light: tick "Get ready for it", start again, stand in the open by day, tick "Traced light in the finished
+   picture". Send `claudetracing.log` and what the window says, whether it works or not. Then "Show: Agreement": green is
+   what the add-on understood of the scene. Then "Light only", and F8 to compare.
+8. The same with Direct3D 12, and with RenoDX.
 
 ## 1. See the frame (needs the game)
-- [ ] Load 0.2 in RDR2, on Vulkan and on Direct3D 12, with and without RenoDX.
+- [ ] Load 0.3 in RDR2, on Vulkan and on Direct3D 12, with and without RenoDX.
 - [ ] Linux: the same Windows add-on with ReShade through Proton (the game has no Linux version of its own). What
       Proton supports of Ray Reconstruction and frame generation is still to be found out.
 - [ ] Singularity OS (a Bazzite fork, so Linux) on the test PC: through Proton. Its system files are read-only, so ReShade
@@ -34,15 +37,18 @@ In this order; each step only makes sense when the one before went well. Story m
 ## 2. The world for rays
 - [ ] **Everything** counts: ground, buildings, plants, people, horses and other animals, the player, props, wagons,
       water, and what is behind the camera or out of view.
-- [ ] Follow the game's draws, also those decided on the card (the capture counts them). What the add-on can't place is
-      reported, not silently left out.
+- [x] Follow the game's draws and find its camera and objects by itself; what can't be placed is reported, not silently
+      left out. Tested with a small game of our own, on Vulkan. Whether RDR2 keeps its things in a way this finds is open.
+- [ ] Draws decided on the card, instanced plants, leaves with holes, meshes that change inside a buffer that stays.
 - [ ] Posed characters taken from the game's own vertex work.
 - [x] Vulkan: ray tracing switched on while the game makes its device (`hook.rs`, `vulkan.rs`). Tested with software cards.
 
 ## 3. Traced light, through the game's own passes
 Where the game already has a pass for an effect, its inputs are used again and its output is replaced. That keeps the
 look, and saves the memory a second set of buffers would take.
-- [ ] Occlusion and bounce light in place of the screen-space ones.
+- [x] Occlusion, bounce light and sun shadows into the finished picture: the preview, tested with the small game.
+- [ ] The same inside the frame, before fog, HUD and tonemap, in place of the screen-space ones.
+- [ ] The sun's direction from the game's shadow camera, colours and roughness from its surfaces.
 - [ ] Sun, moon and lamp shadows.
 - [ ] **Lamps**: lanterns, street lamps, lit windows and head lamps of trains, from the game's own list of lights, each with
       its colour, reach and shadows. One or a few are picked per ray, by how much they matter there.
@@ -64,7 +70,7 @@ look, and saves the memory a second set of buffers would take.
 - [ ] The SDKs aren't in this repository; their licences don't allow it.
 
 ## 5. Speed and memory
-- [ ] A memory budget (`budget.rs`): the add-on shrinks before the game's textures are pushed into system RAM.
+- [x] A memory budget (`budget.rs`): the world for rays shrinks before the game's textures are pushed into system RAM.
 - [ ] Fast paths by what the card reports (`hardware.rs`): reordering, opacity micromaps, RTX Mega Geometry for detail
       levels that change often, plain ray queries for all others.
 

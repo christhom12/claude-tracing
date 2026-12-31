@@ -15,7 +15,9 @@ pub mod event {
     pub const DESTROY_DEVICE: u32 = 1;
     pub const INIT_COMMAND_LIST: u32 = 2;
     pub const DESTROY_COMMAND_LIST: u32 = 3;
+    pub const DESTROY_SWAPCHAIN: u32 = 8;
     pub const INIT_RESOURCE: u32 = 14;
+    pub const CREATE_RESOURCE: u32 = 15;
     pub const DESTROY_RESOURCE: u32 = 16;
     pub const INIT_RESOURCE_VIEW: u32 = 17;
     pub const DESTROY_RESOURCE_VIEW: u32 = 19;
@@ -47,7 +49,13 @@ pub mod event {
 
 pub mod usage {
     pub const DEPTH_STENCIL: u32 = 0x30;
+    pub const VERTEX_BUFFER: u32 = 0x1;
+    pub const INDEX_BUFFER: u32 = 0x2;
     pub const RENDER_TARGET: u32 = 0x4;
+    pub const DEPTH_WRITE: u32 = 0x10;
+    pub const DEPTH_READ: u32 = 0x20;
+    pub const COPY_SOURCE: u32 = 0x800;
+    pub const PRESENT: u32 = 0x8000_0804;
     pub const SHADER_RESOURCE: u32 = 0xC0;
     pub const UNORDERED_ACCESS: u32 = 0x8;
 }
@@ -116,6 +124,7 @@ pub mod subobject {
     pub const PIXEL_SHADER: u32 = 5;
     pub const COMPUTE_SHADER: u32 = 6;
     pub const INPUT_LAYOUT: u32 = 7;
+    pub const TOPOLOGY: u32 = 12;
 }
 
 #[repr(C)]
@@ -247,6 +256,35 @@ impl Obj {
         let (mut heap, mut place) = (0u64, 0u32);
         vcall!(self, 27, fn(u64, u32, u32, *mut u64, *mut u32) -> (), table, binding, array, &mut heap, &mut place);
         (heap, place)
+    }
+    /// Of a swap chain: the texture that is shown next. A struct is returned through a hidden pointer after the object.
+    pub fn back_buffer(self) -> u64 {
+        let now = vcall!(self, 7, fn() -> u32);
+        let mut handle = 0u64;
+        vcall!(self, 5, fn(*mut u64, u32) -> *mut u64, &mut handle, now);
+        handle
+    }
+    /// Of a swap chain: 1 sRGB, 2 scRGB, 3 HDR10.
+    pub fn color_space(self) -> u32 {
+        vcall!(self, 9, fn() -> u32)
+    }
+    /// Of a queue: can it draw? Some games show their pictures from one that only computes.
+    pub fn draws(self) -> bool {
+        const GRAPHICS: u32 = 1;
+        vcall!(self, 4, fn() -> u32) & GRAPHICS != 0
+    }
+    /// Of a queue: ReShade's own command list on it.
+    pub fn immediate(self) -> Option<Obj> {
+        Some(vcall!(self, 7, fn() -> Obj)).filter(|o| !o.0.is_null())
+    }
+    /// Of a queue: hands in what is in that list.
+    pub fn flush(self) {
+        vcall!(self, 6, fn() -> ())
+    }
+    /// Of a command list.
+    pub fn barrier(self, resources: &[u64], old: &[u32], new: &[u32]) {
+        assert!(resources.len() == old.len() && old.len() == new.len());
+        vcall!(self, 4, fn(u32, *const u64, *const u32, *const u32) -> (), resources.len() as u32, resources.as_ptr(), old.as_ptr(), new.as_ptr())
     }
     /// Of an effect runtime: the size of the picture.
     pub fn screen_size(self, w: &mut u32, h: &mut u32) {

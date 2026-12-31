@@ -76,14 +76,34 @@ fn log(line: &str) {
 #[derive(Default)]
 struct Game {
     resources: Resources,
-    views: HashMap<u64, u64>,
-    mapped: HashMap<u64, (usize, usize)>,
+    views: world::Map<u64, u64>,
+    mapped: world::Map<u64, (usize, usize)>,
     memory: memory::Tracker,
 }
 static GAME: LazyLock<RwLock<Game>> = LazyLock::new(Default::default);
 static NOTES: LazyLock<Mutex<capture::Notes>> = LazyLock::new(Default::default);
 static TABLES: LazyLock<inputs::Tables> = LazyLock::new(Default::default);
-static PIPELINES: LazyLock<RwLock<HashMap<u64, Shaders>>> = LazyLock::new(Default::default);
+/// The traced light is wanted and possible: draws are collected.
+static COLLECTING: AtomicBool = AtomicBool::new(false);
+/// Where this game keeps its camera and its objects; or why that isn't known.
+static RECIPE: RwLock<Option<Result<recipe::Recipe, String>>> = RwLock::new(None);
+/// What the lists that were handed in have drawn since the last picture.
+#[derive(Default)]
+struct Collected {
+    seen: Vec<live::Seen>,
+    gaps: HashMap<world::Gap, u32>,
+    /// By depth texture: the camera of the list with the most draws, and how many those are.
+    cameras: world::Map<u64, (u32, inputs::Matrix)>,
+    /// The state that each depth texture was last put in.
+    states: world::Map<u64, u32>,
+}
+static COLLECTED: LazyLock<Mutex<Collected>> = LazyLock::new(Default::default);
+#[derive(Clone, Copy, Default)]
+struct Pipeline {
+    shaders: Shaders,
+    layout: Option<live::Layout>,
+}
+static PIPELINES: LazyLock<RwLock<world::Map<u64, Pipeline>>> = LazyLock::new(Default::default);
 fn game() -> std::sync::RwLockReadGuard<'static, Game> {
     GAME.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -120,6 +140,8 @@ extern "C" fn on_destroy_device(device: Obj) {
         PIPELINES.write().unwrap_or_else(|e| e.into_inner()).clear();
         *lock(&NOTES) = Default::default();
         TABLES.clear();
+        *lock(&COLLECTED) = Default::default();
+        COLLECTING.store(false, Relaxed);
     }
 }
 extern "C" fn on_init_resource(device: Obj, desc: *const ResourceDesc, _: *const c_void, _: u32, resource: u64) {
@@ -133,12 +155,33 @@ extern "C" fn on_init_resource(device: Obj, desc: *const ResourceDesc, _: *const
         }
     }
 }
+/// On Vulkan a buffer can only be copied if that was asked for when it was made.
+extern "C" fn on_create_resource(device: Obj, desc: *mut ResourceDesc, _: *const c_void, _: u32) -> bool {
+    if is_ours(device) && device.api() == GraphicsApi::Vulkan && !card::ours() && let Some(d) = unsafe { desc.as_mut() } {
+        const MESH: u32 = usage::VERTEX_BUFFER | usage::INDEX_BUFFER;
+        if d.kind == reshade::kind::BUFFER && d.usage & MESH != 0 && d.usage & usage::COPY_SOURCE == 0 {
+            d.usage |= usage::COPY_SOURCE;
+            return true;
+        }
+    }
+    false
+}
+extern "C" fn on_destroy_swapchain(swapchain: Obj, _resize: bool) {
+    if is_ours(swapchain.device()) {
+        // The picture's textures can only go when nothing holds them any more.
+        card::live_stop();
+    }
+}
 extern "C" fn on_destroy_resource(device: Obj, resource: u64) {
     if is_ours(device) {
         let mut g = game_mut();
         g.mapped.remove(&resource);
         if let Some(d) = g.resources.remove(&resource) {
             g.memory.freed(&d);
+            drop(g);
+            if COLLECTING.load(Relaxed) {
+                card::goes(resource, d.kind == reshade::kind::BUFFER);
+            }
         }
     }
 }
@@ -176,6 +219,7 @@ extern "C" fn on_init_pipeline(device: Obj, _layout: u64, count: u32, subobjects
     }
     let mut s = Shaders::default();
     let mut layout = String::new();
+    let (mut elements, mut triangles): (&[reshade::InputElement], bool) = (&[], true);
     // SAFETY: ReShade passes `count` subobjects, whose kind says what they point to.
     for o in unsafe { std::slice::from_raw_parts(subobjects, count as usize) } {
         let slot = match o.kind {
@@ -183,7 +227,13 @@ extern "C" fn on_init_pipeline(device: Obj, _layout: u64, count: u32, subobjects
             subobject::PIXEL_SHADER => &mut s.ps,
             subobject::COMPUTE_SHADER => &mut s.cs,
             subobject::INPUT_LAYOUT => {
-                layout = capture::describe_vertices(unsafe { slice(o.data.cast(), o.count) });
+                elements = unsafe { slice(o.data.cast(), o.count) };
+                layout = capture::describe_vertices(elements);
+                continue;
+            }
+            subobject::TOPOLOGY => {
+                const LIST: u32 = 4;
+                triangles = unsafe { o.data.cast::<u32>().as_ref() }.is_none_or(|t| *t == LIST);
                 continue;
             }
             _ => continue,
@@ -204,7 +254,7 @@ extern "C" fn on_init_pipeline(device: Obj, _layout: u64, count: u32, subobjects
         lock(&NOTES).vertices.entry(s.vs).or_default().insert(layout);
     }
     if s != Shaders::default() {
-        PIPELINES.write().unwrap_or_else(|e| e.into_inner()).insert(pipeline, s);
+        PIPELINES.write().unwrap_or_else(|e| e.into_inner()).insert(pipeline, Pipeline { shaders: s, layout: live::Layout::of(elements, triangles) });
     }
 }
 extern "C" fn on_destroy_pipeline(device: Obj, pipeline: u64) {
@@ -214,6 +264,18 @@ extern "C" fn on_destroy_pipeline(device: Obj, pipeline: u64) {
 }
 
 // ---- command lists ------------------------------------------------------------------------------------------
+/// A draw's own offsets. Kept in place: this is written with every draw.
+#[derive(Clone, Copy, Default)]
+struct Offsets([u32; 15], u32);
+impl Offsets {
+    fn set(&mut self, from: &[u32]) {
+        self.1 = from.len().min(self.0.len()) as u32;
+        self.0.iter_mut().zip(from).for_each(|(o, f)| *o = *f);
+    }
+    fn all(&self) -> &[u32] {
+        &self.0[..self.1 as usize]
+    }
+}
 /// Kept with each command list. The game records a list on one thread at a time, so no lock is needed.
 #[derive(Default)]
 struct List {
@@ -221,17 +283,19 @@ struct List {
     compute: u64,
     color: Vec<u64>,
     depth: u64,
-    index: (u64, u64),
+    /// Buffer, offset, and whether an index has 32 bits.
+    index: (u64, u64, bool),
     vertex: (u64, u64, u32),
     reads: Vec<u64>,
     writes: Vec<u64>,
     passes: Vec<Pass>,
     /// By set, for graphics and for compute: the table, and the draw's own offsets that came with it.
-    tables: [Vec<(u64, Vec<u32>)>; 2],
+    tables: [Vec<(u64, Offsets)>; 2],
     /// Descriptors given without a table.
     pushed: [Vec<([u32; 3], inputs::Bound)>; 2],
     push: Vec<u8>,
     sampled: HashMap<Shaders, u32>,
+    collected: Collected,
 }
 static RECORDING: AtomicBool = AtomicBool::new(false);
 
@@ -254,7 +318,15 @@ extern "C" fn on_destroy_list(cl: Obj) {
 }
 extern "C" fn on_reset_list(cl: Obj) {
     if let Some(l) = list(cl) {
-        *l = List::default();
+        // Begun anew, with the room it already has: games do this for every list in every frame.
+        let mut old = std::mem::take(l);
+        old.tables.iter_mut().for_each(Vec::clear);
+        old.pushed.iter_mut().for_each(Vec::clear);
+        old.push.clear();
+        old.collected.seen.clear();
+        old.collected.cameras.clear();
+        (l.tables, l.pushed, l.push) = (old.tables, old.pushed, old.push);
+        (l.collected.seen, l.collected.cameras) = (old.collected.seen, old.collected.cameras);
     }
 }
 unsafe fn slice<'a, T>(p: *const T, n: u32) -> &'a [T] {
@@ -286,9 +358,9 @@ extern "C" fn on_bind_pipeline(cl: Obj, stages: u32, pipeline: u64) {
         }
     }
 }
-extern "C" fn on_index_buffer(cl: Obj, buffer: u64, offset: u64, _size: u32) {
+extern "C" fn on_index_buffer(cl: Obj, buffer: u64, offset: u64, size: u32) {
     if let Some(l) = list(cl) {
-        l.index = (buffer, offset);
+        l.index = (buffer, offset, size == 4);
     }
 }
 extern "C" fn on_vertex_buffers(cl: Obj, first: u32, count: u32, buffers: *const u64, offsets: *const u64, strides: *const u32) {
@@ -336,7 +408,8 @@ extern "C" fn on_bind_tables(cl: Obj, stages: u32, _layout: u64, first: u32, cou
         }
         // Vulkan gives one row of offsets for all sets of a call; they are dealt out when a draw is looked at.
         if let Some(o) = of.get_mut(at) {
-            *o = (*t, if i == 0 { unsafe { slice(offset, offsets) }.to_vec() } else { vec![] });
+            o.0 = *t;
+            o.1.set(if i == 0 { unsafe { slice(offset, offsets) } } else { &[] });
         }
     }
 }
@@ -349,7 +422,7 @@ extern "C" fn on_push_constants(cl: Obj, _stages: u32, _layout: u64, _param: u32
     }
 }
 extern "C" fn on_push_descriptors(cl: Obj, stages: u32, _layout: u64, param: u32, update: *const reshade::TableUpdate) {
-    if !RECORDING.load(Relaxed) {
+    if !RECORDING.load(Relaxed) && !COLLECTING.load(Relaxed) {
         return;
     }
     if let (Some(l), Some(u)) = (list(cl), unsafe { update.as_ref() }) {
@@ -397,8 +470,8 @@ fn sample(l: &List, compute: bool, device: Obj, g: &Game) -> inputs::Sample {
         }));
     };
     for (set, (table, offsets)) in l.tables[compute as usize].iter().enumerate().filter(|(_, t)| t.0 != 0) {
-        if !offsets.is_empty() {
-            own = (set as u32, 0, offsets);
+        if !offsets.all().is_empty() {
+            own = (set as u32, 0, offsets.all());
         }
         let all = if vulkan {
             TABLES.all_vulkan(*table)
@@ -412,11 +485,24 @@ fn sample(l: &List, compute: bool, device: Obj, g: &Game) -> inputs::Sample {
     inputs::Sample { reads, push: l.push.clone() }
 }
 extern "C" fn on_barrier(cl: Obj, count: u32, resources: *const u64, old: *const u32, new: *const u32) {
-    if !RECORDING.load(Relaxed) || old.is_null() || new.is_null() {
+    let (recording, collecting) = (RECORDING.load(Relaxed), COLLECTING.load(Relaxed));
+    if !(recording || collecting) || old.is_null() || new.is_null() || resources.is_null() {
         return;
     }
     let Some(l) = list(cl) else { return };
-    for i in 0..if resources.is_null() { 0 } else { count as usize } {
+    if collecting {
+        let g = game();
+        for i in 0..count as usize {
+            let (r, new) = unsafe { (*resources.add(i), *new.add(i)) };
+            if g.resources.get(&r).is_some_and(|d| d.kind != reshade::kind::BUFFER && d.usage & usage::DEPTH_STENCIL != 0) {
+                l.collected.states.insert(r, new);
+            }
+        }
+    }
+    if !recording {
+        return;
+    }
+    for i in 0..count as usize {
         let (r, new) = unsafe { (*resources.add(i), *new.add(i)) };
         // Vulkan's GENERAL layout has the top bit alone: it can be written.
         let to = if new & usage::UNORDERED_ACCESS != 0 || new == 0x8000_0000 { &mut l.writes } else if new & usage::SHADER_RESOURCE != 0 { &mut l.reads } else { continue };
@@ -433,7 +519,7 @@ fn record(cl: Obj, compute: bool, fill: impl FnOnce(&List, &mut Pass)) {
         return;
     }
     let Some(l) = list(cl) else { return };
-    let shaders = PIPELINES.read().unwrap_or_else(|e| e.into_inner()).get(if compute { &l.compute } else { &l.graphics }).copied().unwrap_or_default();
+    let shaders = PIPELINES.read().unwrap_or_else(|e| e.into_inner()).get(if compute { &l.compute } else { &l.graphics }).copied().unwrap_or_default().shaders;
     let mut p = Pass { compute, shaders, ..Default::default() };
     {
         let g = game();
@@ -464,7 +550,106 @@ extern "C" fn on_draw(cl: Obj, vertices: u32, instances: u32, _: u32, _: u32) ->
     });
     false
 }
+/// The numbers at a spot that the recipe names, as the next draw sees them. This runs for every draw: no copies on the way.
+fn read_spot<const N: usize>(l: &List, spot: &recipe::Spot, device: Obj, vulkan: bool, g: &Game) -> Option<[f32; N]> {
+    let (at, own, offset) = match spot {
+        recipe::Spot::Push(n) => {
+            let b = l.push.get(*n as usize..*n as usize + N * 4)?;
+            return Some(std::array::from_fn(|i| f32::from_le_bytes(b[i * 4..][..4].try_into().unwrap())));
+        }
+        recipe::Spot::Constants { at, own, offset } => (at, own, *offset as u64),
+    };
+    let bound = match l.pushed[0].iter().find(|p| p.0 == *at) {
+        Some(p) => p.1,
+        None => {
+            let table = l.tables[0].get(at[0] as usize)?.0;
+            let place = if vulkan { inputs::vulkan_place(table, at[1], at[2])? } else { device.heap_place(table, at[1], at[2]) };
+            TABLES.get(place)?
+        }
+    };
+    let inputs::Bound::Buffer(buffer, from, _, _) = bound else { return None };
+    let moved = match own {
+        Some((set, n)) => *l.tables[0].get(*set as usize)?.1.all().get(*n as usize)? as u64,
+        None => 0,
+    };
+    let &(base, size) = g.mapped.get(&buffer)?;
+    let start = from + moved + offset;
+    if start + N as u64 * 4 > size as u64 {
+        return None;
+    }
+    // SAFETY: inside a buffer that the game has mapped, and that the draw it is recording right now reads.
+    Some(unsafe { ((base + start as usize) as *const [f32; N]).read_unaligned() })
+}
+/// Takes a draw for the world of rays.
+fn collect(cl: Obj, count: u32, instances: u32, first_index: u32, vertex_offset: i32) {
+    use world::Gap;
+    let Some(l) = list(cl) else { return };
+    let recipe = RECIPE.read().unwrap_or_else(|e| e.into_inner());
+    let (Some(Ok(recipe)), true) = (&*recipe, l.depth != 0) else { return };
+    let p = PIPELINES.read().unwrap_or_else(|e| e.into_inner()).get(&l.graphics).copied().unwrap_or_default();
+    let (device, g) = (cl.device(), game());
+    let vulkan = device.api() == GraphicsApi::Vulkan;
+    let colored = l.color.iter().any(|c| *c != 0);
+
+    if colored && let Some(&depth) = g.views.get(&l.depth) {
+        let known = l.collected.cameras.get_mut(&depth);
+        if let Some(c) = known {
+            c.0 += 1;
+        } else if let Some(d) = g.resources.get(&depth)
+            && let Some(m) = read_spot::<16>(l, &recipe.camera, device, vulkan, &g)
+            && let Some(c) = inputs::camera(&m, recipe.columns, d.width as f32 / d.height.max(1) as f32)
+        {
+            l.collected.cameras.insert(depth, (1, c));
+        }
+    }
+    let taken = || {
+        let layout = p.layout.ok_or(Gap::UnknownVertices)?;
+        if layout.posed {
+            return Err(Gap::Posed);
+        }
+        if instances > 1 {
+            return Err(Gap::Instanced);
+        }
+        let (spot, rows) = recipe.objects.get(&p.shaders.vs).unwrap_or(&recipe.usual);
+        let place = if *rows == 4 { read_spot::<16>(l, spot, device, vulkan, &g).and_then(|m| inputs::object(&m, 4)) } else { read_spot::<12>(l, spot, device, vulkan, &g).and_then(|m| inputs::object(&m, 3)) };
+        let place = place.ok_or(Gap::NoTransform)?;
+        let stride = if layout.stride != 0 { layout.stride } else { l.vertex.2 };
+        let size = |b: u64| g.resources.get(&b).filter(|d| !vulkan || d.usage & usage::COPY_SOURCE != 0).map(|d| d.buffer_size());
+        // Direct3D 12 can't copy from memory that the game writes by itself without a word; what lies there is drawn once.
+        let (Some(indices), Some(vertices)) = (size(l.index.0), size(l.vertex.0)) else { return Err(Gap::UnknownVertices) };
+        if !vulkan && (g.mapped.contains_key(&l.index.0) || g.mapped.contains_key(&l.vertex.0)) {
+            return Err(Gap::UnknownVertices);
+        }
+        let offset = l.vertex.1 as i64 + vertex_offset as i64 * stride as i64;
+        let mesh = MeshKey { index_buffer: l.index.0, index_offset: l.index.1, first_index, index_count: count, vertex_buffer: l.vertex.0, vertex_offset: offset, stride };
+        let source = gather::Source {
+            indices: gather::From::Card(l.index.0, indices), index_offset: l.index.1 + first_index as u64 * if l.index.2 { 4 } else { 2 }, index_count: count, wide: l.index.2,
+            vertices: gather::From::Card(l.vertex.0, vertices), vertex_offset: offset, stride, position: layout.position, normal: layout.normal, scale: glam::Vec3::ONE, offset: glam::Vec3::ZERO,
+        };
+        Ok(live::Seen { mesh, source, place, colored })
+    };
+    match taken() {
+        Ok(s) => l.collected.seen.push(s),
+        Err(gap) => *l.collected.gaps.entry(gap).or_default() += 1,
+    }
+}
+impl Collected {
+    fn add(&mut self, o: &Collected) {
+        self.seen.extend_from_slice(&o.seen);
+        o.gaps.iter().for_each(|(k, n)| *self.gaps.entry(*k).or_default() += n);
+        self.states.extend(&o.states);
+        for (k, c) in &o.cameras {
+            let mine = self.cameras.entry(*k).or_insert(*c);
+            if c.0 > mine.0 {
+                *mine = *c;
+            }
+        }
+    }
+}
 extern "C" fn on_draw_indexed(cl: Obj, count: u32, instances: u32, first_index: u32, vertex_offset: i32, _: u32) -> bool {
+    if COLLECTING.load(Relaxed) {
+        collect(cl, count, instances, first_index, vertex_offset);
+    }
     record(cl, false, |l, p| {
         (p.draws, p.max_vertices, p.instanced) = (1, count, (instances > 1) as u32);
         p.triangles = count as u64 / 3 * instances as u64;
@@ -480,6 +665,9 @@ extern "C" fn on_dispatch(cl: Obj, x: u32, y: u32, z: u32) -> bool {
     false
 }
 extern "C" fn on_indirect(cl: Obj, kind: u32, _buffer: u64, _offset: u64, count: u32, _stride: u32) -> bool {
+    if COLLECTING.load(Relaxed) && matches!(kind, 0..=2) && let Some(l) = list(cl) {
+        *l.collected.gaps.entry(world::Gap::DecidedOnCard).or_default() += count.max(1);
+    }
     record(cl, !matches!(kind, 0..=2), |_, p| p.indirect = count.max(1));
     false
 }
@@ -502,6 +690,8 @@ struct Frame {
     lists: u32,
     last_tick: f64,
     usage: memory::Usage,
+    /// What the traced light says of itself.
+    light: String,
 }
 /// Frames that still have to go well before the start with ray tracing counts as one that worked.
 static STARTING: AtomicU64 = AtomicU64::new(0);
@@ -516,6 +706,9 @@ fn started_well() {
 static FRAMES: LazyLock<Mutex<Frame>> = LazyLock::new(Default::default);
 
 extern "C" fn on_execute(_queue: Obj, cl: Obj) {
+    if COLLECTING.load(Relaxed) && let Some(l) = list(cl) {
+        lock(&COLLECTED).add(&l.collected);
+    }
     if RECORDING.load(Relaxed)
         && let Some(l) = list(cl)
     {
@@ -528,6 +721,9 @@ extern "C" fn on_execute(_queue: Obj, cl: Obj) {
 }
 /// A list inside a list: its passes happen here.
 extern "C" fn on_execute_secondary(cl: Obj, inner: Obj) {
+    if COLLECTING.load(Relaxed) && let (Some(l), Some(i)) = (list(cl), list(inner)) {
+        l.collected.add(&i.collected);
+    }
     if RECORDING.load(Relaxed)
         && let (Some(l), Some(i)) = (list(cl), list(inner))
     {
@@ -535,7 +731,116 @@ extern "C" fn on_execute_secondary(cl: Obj, inner: Obj) {
     }
 }
 
-extern "C" fn on_present(queue: Obj, _swapchain: Obj, _: *const c_void, _: *const c_void, _: u32, _: *const c_void) {
+/// The traced light for this picture. What it says is for the window.
+fn traced_light(queue: Obj, swapchain: Obj, h: &Host, used: &memory::Usage) -> Option<String> {
+    if !settings::on(Id::RayTracing) {
+        if COLLECTING.swap(false, Relaxed) || card::live_runs() {
+            card::live_stop();
+            *lock(&COLLECTED) = Default::default();
+        }
+        return None;
+    }
+    if !FOLLOWING.load(Relaxed) {
+        return Some("Tick \"Get ready for it\" and start the game again: what the game's draws read must be followed from the start.".into());
+    }
+    match &*RECIPE.read().unwrap_or_else(|e| e.into_inner()) {
+        None => {
+            ask_capture(&mut lock(&FRAMES));
+            return Some("Looking for the game's camera and objects in one frame.".into());
+        }
+        Some(Err(e)) => return Some(format!("The scene wasn't found in the last frame capture: {e}. Capture another frame in the open, not in a menu.")),
+        Some(Ok(_)) => {}
+    }
+    let device = queue.device();
+    if card::testing() {
+        COLLECTING.store(false, Relaxed);
+        card::live_stop();
+        return Some("Paused while the test runs.".into());
+    }
+    if !queue.draws() {
+        return stop_light("The traced light can't run: the game shows its pictures from a queue that can't draw.".into());
+    }
+    if !card::live_runs() {
+        match card::live_start(device, queue, &h.dir) {
+            Ok(card) => log(&format!("[light] The traced light runs on {card}.")),
+            Err(e) => return stop_light(format!("The traced light can't run: {e}.")),
+        }
+    }
+    if !COLLECTING.swap(true, Relaxed) {
+        return Some("Starting.".into());
+    }
+    let c = std::mem::take(&mut *lock(&COLLECTED));
+    let (up, flip) = match &*RECIPE.read().unwrap_or_else(|e| e.into_inner()) {
+        Some(Ok(r)) => (r.up, r.flip),
+        _ => return None,
+    };
+    // The depth keeps its state until the game changes it.
+    static STATES: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(Default::default);
+    lock(&STATES).extend(&c.states);
+    // The player's view is the one with the most draws.
+    let Some((&depth, &(_, inputs::Matrix::Camera { eye, forward, lens, .. }))) = c.cameras.iter().max_by_key(|c| c.1.0) else {
+        return Some(format!("No camera in this frame's {} draws: a menu, a map or a film.", c.seen.len()));
+    };
+    let picture = swapchain.back_buffer();
+    let texture = |raw: u64, needs: u32, what: &str| {
+        let d = *game().resources.get(&raw).ok_or(format!("the {what} isn't known"))?;
+        let format = import::format(d.format).ok_or(format!("the {what}'s format {} can't be used", d.format))?;
+        if d.usage & needs == 0 || d.samples > 1 || d.levels > 1 || d.depth_or_layers > 1 {
+            return Err(format!("the {what} can't be read: use {:x}, {} samples, {} levels, {} layers", d.usage, d.samples, d.levels, d.depth_or_layers));
+        }
+        Ok(card::Texture { raw, size: (d.width, d.height), format })
+    };
+    let (p, d) = match (texture(picture, usage::COPY_SOURCE, "picture"), texture(depth, usage::SHADER_RESOURCE, "depth")) {
+        (Ok(p), Ok(d)) => (p, d),
+        (Err(e), _) | (_, Err(e)) => return stop_light(format!("The traced light can't run: {e}.")),
+    };
+    use settings::get;
+    let transfer = match (swapchain.color_space(), p.format) {
+        (3, _) => compose::Transfer::Pq,
+        (_, wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb) => compose::Transfer::Light,
+        _ => compose::Transfer::Srgb,
+    };
+    let show = [compose::Show::On, compose::Show::Split, compose::Show::Light, compose::Show::Match][get(Id::Show) as usize % 4];
+    let wish = live::Wish {
+        set: settings::trace_settings(get), scale: get(Id::RenderScale), show, transfer, strength: get(Id::Strength), to_sun: live::to_sun(get(Id::SunHeight), get(Id::SunAround)), sun: get(Id::SunPart), distance: get(Id::WorldDistance),
+    };
+    let give_up = match budget::decide(used.vram, used.vram_budget, card::live_bytes() as f64 / 1048576.0, 0.0) {
+        budget::Action::Shrink(mb) => (mb as u64) << 20,
+        _ => 0,
+    };
+    let Some(cl) = queue.immediate() else { return stop_light("The traced light can't run: ReShade has no command list on this queue.".into()) };
+    // ReShade puts both into states that the renderer knows, and back; its list also keeps the order with what is shown.
+    let was = lock(&STATES).get(&depth).copied().unwrap_or(usage::DEPTH_WRITE);
+    let readable = if device.api() == GraphicsApi::Vulkan { usage::DEPTH_READ | usage::SHADER_RESOURCE } else { usage::SHADER_RESOURCE };
+    let both = [picture, depth];
+    cl.barrier(&both, &[usage::PRESENT, was], &[usage::RENDER_TARGET, readable]);
+    queue.flush();
+    // SAFETY: both textures are the game's, alive, in the states just made; this is the thread that presents.
+    let result = unsafe {
+        card::live_frame(p, d, &wish, |b| game().resources.contains_key(&b), |picture, depth| live::Now {
+            seen: c.seen, gaps: c.gaps.into_iter().collect(), eye: eye.into(), forward: forward.into(), lens, up, flip, picture, depth, give_up,
+        })
+    };
+    cl.barrier(&both, &[usage::RENDER_TARGET, readable], &[usage::PRESENT, was]);
+    queue.flush();
+    match result {
+        Ok(_) => card::live_text(),
+        Err(e) => stop_light(format!("The traced light has ended: {e}.")),
+    }
+}
+/// Switches it off and says why, once.
+fn stop_light(why: String) -> Option<String> {
+    log(&format!("[light] {why}"));
+    COLLECTING.store(false, Relaxed);
+    card::live_stop();
+    settings::set(Id::RayTracing as usize, 0.0);
+    lock(&FRAMES).light = why;
+    None
+}
+/// Descriptor tables have been followed since the start.
+static FOLLOWING: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_present(queue: Obj, swapchain: Obj, _: *const c_void, _: *const c_void, _: u32, _: *const c_void) {
     let device = queue.device();
     if !is_ours(device) {
         return;
@@ -549,6 +854,12 @@ extern "C" fn on_present(queue: Obj, _swapchain: Obj, _: *const c_void, _: *cons
         let size = if screen.0 == 0 { (960, 540) } else { ((screen.0 as f32 * scale) as u32, (screen.1 as f32 * scale) as u32) };
         let about = || format!("Game: {}, {:?}, back buffer {} x {}{}\n", h.profile.name, device.api(), screen.0, screen.1, if h.renodx.load(Relaxed) { ", with RenoDX" } else { "" });
         card::frame(device, queue, size, &used, about, &h.dir).iter().for_each(|l| log(l));
+    }
+    if let Some(h) = HOST.get() {
+        let used = lock(&FRAMES).usage;
+        if let Some(said) = traced_light(queue, swapchain, h, &used) {
+            lock(&FRAMES).light = said;
+        }
     }
     match STARTING.load(Relaxed) {
         0 => {}
@@ -569,6 +880,15 @@ extern "C" fn on_present(queue: Obj, _swapchain: Obj, _: *const c_void, _: *cons
             RECORDING.store(false, Relaxed);
             (f.captures, f.lists) = (f.captures + 1, 0);
             write_capture(&passes, f.screen, f.captures, frame, device.api());
+            if FOLLOWING.load(Relaxed) {
+                let learned = recipe::learn(&passes, f.screen.0 as f32 / f.screen.1.max(1) as f32);
+                log(&match &learned { Ok(r) => format!("[light] Found: {}.", r.text()), Err(e) => format!("[light] The scene wasn't found in this frame: {e}.") });
+                let mut known = RECIPE.write().unwrap_or_else(|e| e.into_inner());
+                // A capture of a menu doesn't take away what was learned.
+                if learned.is_ok() || !matches!(&*known, Some(Ok(_))) {
+                    *known = Some(learned);
+                }
+            }
             Step::Idle
         }
     };
@@ -663,6 +983,13 @@ extern "C" fn on_reshade_present(runtime: Obj) {
     if w > 0 && h > 0 {
         f.screen = (w, h);
     }
+    if runtime.key_pressed(settings::get(Id::CompareKey) as u32) {
+        let on = settings::on(Id::Strength);
+        static WAS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        // Back to the strength it had.
+        let was = f32::from_bits(WAS.swap(settings::get(Id::Strength).to_bits(), Relaxed));
+        settings::set(Id::Strength as usize, if on { 0.0 } else if was > 0.0 { was } else { 1.0 });
+    }
     if runtime.key_pressed(settings::get(Id::CaptureKey) as u32) {
         ask_capture(&mut f);
     }
@@ -717,7 +1044,19 @@ extern "C" fn draw_window(_runtime: Obj) {
         ui.text(&said);
     }
     ui.separator();
-    ui.text_colored(warn, "The traced effects aren't connected to the game yet: their settings are shown, but do nothing.");
+    for (i, p) in settings::PRESETS.iter().enumerate() {
+        if i > 0 {
+            ui.same_line();
+        }
+        if ui.button(p.name) {
+            p.values.iter().for_each(|(id, v)| settings::set(*id as usize, *v));
+        }
+    }
+    let light = lock(&FRAMES).light.clone();
+    if !light.is_empty() {
+        ui.text(&light);
+    }
+    ui.text_colored(warn, "The traced light is a preview. Greyed settings do nothing yet.");
     let (mut section, mut open) = ("", false);
     for (i, o) in settings::OPTIONS.iter().enumerate() {
         if o.section != section {
@@ -760,6 +1099,11 @@ fn draw_option(ui: &imgui::Ui, i: usize, o: &settings::Opt) {
 }
 
 // ---- start --------------------------------------------------------------------------------------------------
+/// For tests: the device of a made-up game.
+#[doc(hidden)]
+pub fn stand_in(r: render::Renderer, name: String) {
+    card::stand_in(r, name);
+}
 /// Starts the add-on. `dir`: where its files go; `exe`: the game's file name.
 pub fn start(module: *mut c_void, exports: reshade::Exports, dir: PathBuf, exe: &str) -> bool {
     if !reshade::connect(module, exports) {
@@ -777,6 +1121,7 @@ pub fn start(module: *mut c_void, exports: reshade::Exports, dir: PathBuf, exe: 
         if let Some(what) = guard::Guard::new(dir, note).left_over() {
             log(&format!("[guard] The game ended during {what} last time. Ray tracing in the game's device is switched off; it can be switched on again in the window."));
             settings::set(Id::RtDevice as usize, 0.0);
+            settings::set(Id::RayTracing as usize, 0.0);
         }
     }
     if settings::on(Id::RtDevice) {
@@ -817,8 +1162,13 @@ pub fn start(module: *mut c_void, exports: reshade::Exports, dir: PathBuf, exe: 
         EXECUTE_SECONDARY on_execute_secondary as fn(Obj, Obj);
         PRESENT on_present as fn(Obj, Obj, *const c_void, *const c_void, u32, *const c_void);
         RESHADE_PRESENT on_reshade_present as fn(Obj);
+        DESTROY_SWAPCHAIN on_destroy_swapchain as fn(Obj, bool);
     }
-    if settings::on(Id::CaptureReads) {
+    if settings::on(Id::LiveReady) {
+        on! { CREATE_RESOURCE on_create_resource as fn(Obj, *mut ResourceDesc, *const c_void, u32) -> bool; }
+    }
+    if settings::on(Id::CaptureReads) || settings::on(Id::LiveReady) {
+        FOLLOWING.store(true, Relaxed);
         on! {
             UPDATE_DESCRIPTOR_TABLES on_update_tables as fn(Obj, u32, *const reshade::TableUpdate) -> bool;
             COPY_DESCRIPTOR_TABLES on_copy_tables as fn(Obj, u32, *const reshade::TableCopy) -> bool;

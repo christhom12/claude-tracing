@@ -48,11 +48,11 @@ jobs:
           cargo build --release -p lab --tests --bins
           warp="$(find sdk -ipath '*x64*' -name d3d10warp.dll | head -1)"
           # Windows takes the copy next to the program before its own older one.
-          find target/release \( -name 'physics-*.exe' -o -name 'denoiser-*.exe' -o -name 'water-*.exe' -o -name 'gather-*.exe' -o -name 'compose-*.exe' -o -name 'live-*.exe' -o -name 'windows-*.exe' -o -name 'lab.exe' -o -name 'claudetracing-check.exe' \) | while read -r exe; do cp "$warp" "$(dirname "$exe")/"; done
+          find target/release \( -name 'physics-*.exe' -o -name 'denoiser-*.exe' -o -name 'water-*.exe' -o -name 'gather-*.exe' -o -name 'compose-*.exe' -o -name 'live-*.exe' -o -name 'addon-*.exe' -o -name 'windows-*.exe' -o -name 'lab.exe' -o -name 'claudetracing-check.exe' \) | while read -r exe; do cp "$warp" "$(dirname "$exe")/"; done
           echo "LAB_DXC=$(cygpath -w "$(find "$PWD/sdk" -ipath '*x64*' -name dxcompiler.dll | head -1)")" >> "$GITHUB_ENV"
           echo "LAB_API=dx12" >> "$GITHUB_ENV"
       - name: Path tracer and denoiser on Direct3D 12
-        run: cargo test --release -p lab --test physics --test denoiser --test shader_info --test water --test gather --test compose -- --nocapture --test-threads=2
+        run: cargo test --release -p lab --test physics --test denoiser --test shader_info --test water --test gather --test compose --test live --test addon -- --nocapture --test-threads=2
       - name: In the part of the game, Direct3D 12
         run: cargo test --release -p lab --test windows on_the_games -- --nocapture
       - name: In the part of the game, Vulkan through the hook

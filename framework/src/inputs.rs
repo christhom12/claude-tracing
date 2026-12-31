@@ -4,7 +4,7 @@
 //! Games fill their descriptor tables long before they draw with them, so the tables are followed from the start.
 use crate::camera;
 use crate::reshade::{BufferRange, SamplerAndView, TableCopy, TableUpdate, descriptor};
-use std::collections::HashMap;
+use crate::world::Map;
 use std::fmt::Write;
 use std::sync::Mutex;
 
@@ -25,14 +25,14 @@ const MOST_ARRAY: u32 = 64;
 const SHARDS: usize = 64;
 const MOST: usize = 30_000;
 /// Many threads write here, so it is split into parts with a lock each.
-pub struct Tables([Mutex<HashMap<Place, Bound>>; SHARDS]);
+pub struct Tables([Mutex<Map<Place, Bound>>; SHARDS]);
 impl Default for Tables {
     fn default() -> Self {
         Self(std::array::from_fn(|_| Default::default()))
     }
 }
 impl Tables {
-    fn shard(&self, p: Place) -> std::sync::MutexGuard<'_, HashMap<Place, Bound>> {
+    fn shard(&self, p: Place) -> std::sync::MutexGuard<'_, Map<Place, Bound>> {
         let h = (p.0 ^ (p.1 >> 8) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58;
         self.0[h as usize].lock().unwrap_or_else(|e| e.into_inner())
     }

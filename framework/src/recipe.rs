@@ -26,7 +26,7 @@ pub struct Recipe {
     /// The matrix has the picture upside down, as Vulkan's own way is.
     pub flip: bool,
     /// By vertex shader: where the object's place is, and in how many rows.
-    pub objects: HashMap<u32, (Spot, u8)>,
+    pub objects: crate::world::Map<u32, (Spot, u8)>,
     /// For shaders the capture hadn't seen.
     pub usual: (Spot, u8),
 }

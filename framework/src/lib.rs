@@ -11,6 +11,7 @@ pub mod device;
 pub mod gputest;
 pub mod guard;
 pub mod hardware;
+pub mod inputs;
 #[cfg(windows)]
 pub mod hook;
 mod imgui;
@@ -76,6 +77,7 @@ struct Game {
 }
 static GAME: LazyLock<RwLock<Game>> = LazyLock::new(Default::default);
 static NOTES: LazyLock<Mutex<capture::Notes>> = LazyLock::new(Default::default);
+static TABLES: LazyLock<inputs::Tables> = LazyLock::new(Default::default);
 static PIPELINES: LazyLock<RwLock<HashMap<u64, Shaders>>> = LazyLock::new(Default::default);
 fn game() -> std::sync::RwLockReadGuard<'static, Game> {
     GAME.read().unwrap_or_else(|e| e.into_inner())
@@ -112,6 +114,7 @@ extern "C" fn on_destroy_device(device: Obj) {
         *game_mut() = Game::default();
         PIPELINES.write().unwrap_or_else(|e| e.into_inner()).clear();
         *lock(&NOTES) = Default::default();
+        TABLES.clear();
     }
 }
 extern "C" fn on_init_resource(device: Obj, desc: *const ResourceDesc, _: *const c_void, _: u32, resource: u64) {
@@ -218,6 +221,12 @@ struct List {
     reads: Vec<u64>,
     writes: Vec<u64>,
     passes: Vec<Pass>,
+    /// By set, for graphics and for compute: the table, and the draw's own offsets that came with it.
+    tables: [Vec<(u64, Vec<u32>)>; 2],
+    /// Descriptors given without a table.
+    pushed: [Vec<([u32; 3], inputs::Bound)>; 2],
+    push: Vec<u8>,
+    sampled: HashMap<Shaders, u32>,
 }
 static RECORDING: AtomicBool = AtomicBool::new(false);
 
@@ -287,6 +296,113 @@ extern "C" fn on_vertex_buffers(cl: Obj, first: u32, count: u32, buffers: *const
         l.vertex = (at(buffers), at(offsets), unsafe { strides.as_ref() }.copied().unwrap_or(0));
     }
 }
+/// Where a table's binding lies, for this API. None: not followed.
+fn place(device: Obj) -> impl Fn(u64, u32, u32) -> Option<inputs::Place> {
+    let vulkan = device.api() == GraphicsApi::Vulkan;
+    move |table, binding, array| {
+        if vulkan {
+            return inputs::vulkan_place(table, binding, array);
+        }
+        Some(device.heap_place(table, binding, array)).filter(|p| p.0 != 0)
+    }
+}
+extern "C" fn on_update_tables(device: Obj, count: u32, updates: *const reshade::TableUpdate) -> bool {
+    if is_ours(device) && !card::ours() {
+        let place = place(device);
+        // SAFETY: as ReShade passes them.
+        unsafe { slice(updates, count).iter().filter(|u| u.table != 0).for_each(|u| TABLES.update(u, &place)) };
+    }
+    false
+}
+extern "C" fn on_copy_tables(device: Obj, count: u32, copies: *const reshade::TableCopy) -> bool {
+    if is_ours(device) && !card::ours() {
+        let place = place(device);
+        unsafe { slice(copies, count) }.iter().for_each(|c| TABLES.copy(c, &place));
+    }
+    false
+}
+extern "C" fn on_bind_tables(cl: Obj, stages: u32, _layout: u64, first: u32, count: u32, tables: *const u64, offsets: u32, offset: *const u32) {
+    let Some(l) = list(cl) else { return };
+    let of = &mut l.tables[(stages == stage::SHADER_COMPUTE) as usize];
+    for (i, t) in unsafe { slice(tables, count) }.iter().enumerate().take(16) {
+        let at = first as usize + i;
+        if at >= of.len() {
+            of.resize(at.min(63) + 1, Default::default());
+        }
+        // Vulkan gives one row of offsets for all sets of a call; they are dealt out when a draw is looked at.
+        if let Some(o) = of.get_mut(at) {
+            *o = (*t, if i == 0 { unsafe { slice(offset, offsets) }.to_vec() } else { vec![] });
+        }
+    }
+}
+extern "C" fn on_push_constants(cl: Obj, _stages: u32, _layout: u64, _param: u32, first: u32, count: u32, values: *const u32) {
+    let Some(l) = list(cl) else { return };
+    let (from, values) = (first as usize * 4, unsafe { slice(values, count.min(64)) });
+    if from + values.len() * 4 <= 256 {
+        l.push.resize(l.push.len().max(from + values.len() * 4), 0);
+        values.iter().enumerate().for_each(|(i, v)| l.push[from + i * 4..][..4].copy_from_slice(&v.to_le_bytes()));
+    }
+}
+extern "C" fn on_push_descriptors(cl: Obj, stages: u32, _layout: u64, param: u32, update: *const reshade::TableUpdate) {
+    if !RECORDING.load(Relaxed) {
+        return;
+    }
+    if let (Some(l), Some(u)) = (list(cl), unsafe { update.as_ref() }) {
+        let of = &mut l.pushed[(stages == stage::SHADER_COMPUTE) as usize];
+        for i in 0..u.count.min(16) {
+            // SAFETY: as ReShade passes it.
+            if let Some(b) = unsafe { inputs::read(u, i) } {
+                let at = [param, u.binding, u.array_offset + i];
+                of.retain(|p| p.0 != at);
+                of.push((at, b));
+            }
+        }
+    }
+}
+/// What the next draw reads, as it is now.
+fn sample(l: &List, compute: bool, device: Obj, g: &Game) -> inputs::Sample {
+    use inputs::{Bound, KEPT, Read};
+    let vulkan = device.api() == GraphicsApi::Vulkan;
+    let mut reads = vec![];
+    let mut own: std::collections::VecDeque<u32> = Default::default();
+    let mut add = |at: [u32; 3], b: Bound, own: &mut std::collections::VecDeque<u32>| {
+        if reads.len() >= 48 {
+            return;
+        }
+        reads.push((at, match b {
+            Bound::View(v) => match g.views.get(&v) {
+                Some(r) => Read::Resource(*r),
+                None => return,
+            },
+            Bound::Buffer(buffer, offset, size, moves) => {
+                let offset = offset + if moves { own.pop_front().unwrap_or(0) as u64 } else { 0 };
+                let mut bytes = vec![];
+                if let Some(&(base, mapped)) = g.mapped.get(&buffer) {
+                    let n = (mapped as u64).saturating_sub(offset).min(size).min(KEPT as u64) as usize;
+                    bytes = vec![0; n];
+                    if n == 0 || !read_memory(base + offset as usize, &mut bytes) {
+                        bytes.clear();
+                    }
+                }
+                Read::Constants { buffer, offset, size, bytes }
+            }
+        }));
+    };
+    for (set, (table, offsets)) in l.tables[compute as usize].iter().enumerate().filter(|(_, t)| t.0 != 0) {
+        if !offsets.is_empty() {
+            own = offsets.iter().copied().collect();
+        }
+        let all = if vulkan {
+            TABLES.all_vulkan(*table)
+        } else {
+            let (heap, first) = device.heap_place(*table, 0, 0);
+            TABLES.all_heap(heap, first)
+        };
+        all.into_iter().for_each(|(binding, array, b)| add([set as u32, binding, array], b, &mut own));
+    }
+    l.pushed[compute as usize].iter().for_each(|(at, b)| add(*at, *b, &mut Default::default()));
+    inputs::Sample { reads, push: l.push.clone() }
+}
 extern "C" fn on_barrier(cl: Obj, count: u32, resources: *const u64, old: *const u32, new: *const u32) {
     if !RECORDING.load(Relaxed) || old.is_null() || new.is_null() {
         return;
@@ -302,6 +418,8 @@ extern "C" fn on_barrier(cl: Obj, count: u32, resources: *const u64, old: *const
     }
 }
 
+/// Of this capture, so that it can't grow without end.
+static SAMPLES: AtomicU64 = AtomicU64::new(0);
 fn record(cl: Obj, compute: bool, fill: impl FnOnce(&List, &mut Pass)) {
     if !RECORDING.load(Relaxed) {
         return;
@@ -320,6 +438,12 @@ fn record(cl: Obj, compute: bool, fill: impl FnOnce(&List, &mut Pass)) {
         (p.reads, p.writes) = (textures(&mut l.reads), textures(&mut l.writes));
     }
     fill(l, &mut p);
+    // The first draws with each pair of shaders in this list. Shaders used in many lists are cut down in the report.
+    let n = l.sampled.entry(shaders).or_default();
+    *n += 1;
+    if *n <= 3 && SAMPLES.fetch_add(1, Relaxed) < 3000 && settings::on(Id::CaptureReads) {
+        p.samples.push(sample(l, compute, cl.device(), &game()));
+    }
     match l.passes.last_mut() {
         Some(last) if last.continues(&p) => last.absorb(p),
         _ => l.passes.push(p),
@@ -367,6 +491,7 @@ struct Frame {
     step: Step,
     screen: (u32, u32),
     captures: u32,
+    lists: u32,
     last_tick: f64,
     usage: memory::Usage,
 }
@@ -385,9 +510,20 @@ static FRAMES: LazyLock<Mutex<Frame>> = LazyLock::new(Default::default);
 extern "C" fn on_execute(_queue: Obj, cl: Obj) {
     if RECORDING.load(Relaxed)
         && let Some(l) = list(cl)
-        && let Step::Collecting(all) = &mut lock(&FRAMES).step
     {
-        all.extend(l.passes.iter().cloned());
+        let f = &mut *lock(&FRAMES);
+        if let Step::Collecting(all) = &mut f.step {
+            f.lists += 1;
+            all.extend(l.passes.iter().map(|p| Pass { list: f.lists, ..p.clone() }));
+        }
+    }
+}
+/// A list inside a list: its passes happen here.
+extern "C" fn on_execute_secondary(cl: Obj, inner: Obj) {
+    if RECORDING.load(Relaxed)
+        && let (Some(l), Some(i)) = (list(cl), list(inner))
+    {
+        l.passes.extend(i.passes.iter().cloned());
     }
 }
 
@@ -417,12 +553,13 @@ extern "C" fn on_present(queue: Obj, _swapchain: Obj, _: *const c_void, _: *cons
         Step::Idle => Step::Idle,
         Step::Asked => {
             RECORDING.store(true, Relaxed);
+            SAMPLES.store(0, Relaxed);
             Step::Warming
         }
         Step::Warming => Step::Collecting(vec![]),
         Step::Collecting(passes) => {
             RECORDING.store(false, Relaxed);
-            f.captures += 1;
+            (f.captures, f.lists) = (f.captures + 1, 0);
             write_capture(&passes, f.screen, f.captures, frame, device.api());
             Step::Idle
         }
@@ -669,8 +806,18 @@ pub fn start(module: *mut c_void, exports: reshade::Exports, dir: PathBuf, exe: 
         DISPATCH on_dispatch as fn(Obj, u32, u32, u32) -> bool;
         DRAW_OR_DISPATCH_INDIRECT on_indirect as fn(Obj, u32, u64, u64, u32, u32) -> bool;
         EXECUTE_COMMAND_LIST on_execute as fn(Obj, Obj);
+        EXECUTE_SECONDARY on_execute_secondary as fn(Obj, Obj);
         PRESENT on_present as fn(Obj, Obj, *const c_void, *const c_void, u32, *const c_void);
         RESHADE_PRESENT on_reshade_present as fn(Obj);
+    }
+    if settings::on(Id::CaptureReads) {
+        on! {
+            UPDATE_DESCRIPTOR_TABLES on_update_tables as fn(Obj, u32, *const reshade::TableUpdate) -> bool;
+            COPY_DESCRIPTOR_TABLES on_copy_tables as fn(Obj, u32, *const reshade::TableCopy) -> bool;
+            BIND_DESCRIPTOR_TABLES on_bind_tables as fn(Obj, u32, u64, u32, u32, *const u64, u32, *const u32);
+            PUSH_CONSTANTS on_push_constants as fn(Obj, u32, u64, u32, u32, u32, *const u32);
+            PUSH_DESCRIPTORS on_push_descriptors as fn(Obj, u32, u64, u32, *const reshade::TableUpdate);
+        }
     }
     (api.f.register_overlay)(c"Claude Tracing".as_ptr(), draw_window);
     true

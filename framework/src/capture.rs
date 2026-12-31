@@ -3,11 +3,12 @@
 //! Each command list records its own passes, and they join the frame when the list is executed, so games that record
 //! on many threads come out in the right order. Candidates are judged by what a pass does, never by texture format:
 //! RenoDX upgrades formats.
+use crate::inputs::{self, Sample};
 use crate::reshade::{ResourceDesc, kind};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Shaders {
     pub vs: u32,
     pub ps: u32,
@@ -43,11 +44,15 @@ pub struct Pass {
     /// Textures made readable or writable since the pass before.
     pub reads: Vec<u64>,
     pub writes: Vec<u64>,
+    /// What a few of its draws read.
+    pub samples: Vec<Sample>,
+    /// Which command list it was in, in the order they were handed to the card.
+    pub list: u32,
 }
 
 impl Pass {
     pub fn continues(&self, next: &Pass) -> bool {
-        !self.compute && !next.compute && self.shaders == next.shaders && self.color == next.color && self.depth == next.depth && next.reads.is_empty() && next.writes.is_empty()
+        !self.compute && !next.compute && self.list == next.list && self.shaders == next.shaders && self.color == next.color && self.depth == next.depth && next.reads.is_empty() && next.writes.is_empty()
     }
     pub fn absorb(&mut self, next: Pass) {
         self.draws += next.draws;
@@ -56,6 +61,7 @@ impl Pass {
         self.triangles += next.triangles;
         self.max_vertices = self.max_vertices.max(next.max_vertices);
         self.meshes.extend(next.meshes);
+        self.samples.extend(next.samples);
     }
 }
 
@@ -222,8 +228,27 @@ impl Report<'_> {
             }
         }
         s.push('\n');
-        let _ = writeln!(s, "CAMERA\n{}\nPASSES", if self.camera.is_empty() { "  not looked for\n" } else { &self.camera });
+
+        let _ = writeln!(s, "WHAT DRAWS READ (up to three draws of each pair of shaders)");
+        let aspect = self.screen.0 as f32 / self.screen.1.max(1) as f32;
+        let mut shown: HashMap<Shaders, u32> = HashMap::new();
         for (i, (p, role)) in self.passes.iter().zip(&roles).enumerate() {
+            for sample in &p.samples {
+                let n = shown.entry(p.shaders).or_default();
+                *n += 1;
+                if *n <= 3 {
+                    let _ = writeln!(s, "  pass {i} {}, VS {:08x} PS {:08x} CS {:08x}", role.map_or("-".into(), |r| format!("{r:?}")), p.shaders.vs, p.shaders.ps, p.shaders.cs);
+                    s.push_str(&inputs::describe(sample, aspect, |id| name(&id)));
+                }
+            }
+        }
+        s.push('\n');
+        let _ = writeln!(s, "CAMERA\n{}\nPASSES", if self.camera.is_empty() { "  not looked for\n" } else { &self.camera });
+        let mut list_before = None;
+        for (i, (p, role)) in self.passes.iter().zip(&roles).enumerate() {
+            if list_before.replace(p.list) != Some(p.list) {
+                let _ = writeln!(s, "  -- command list {}", p.list);
+            }
             let _ = write!(s, "{i:4} ");
             if p.compute {
                 let _ = write!(s, "compute CS {:08x} | {}x{}x{} groups", p.shaders.cs, p.groups[0], p.groups[1], p.groups[2]);

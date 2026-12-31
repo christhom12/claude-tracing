@@ -86,6 +86,7 @@ options! {
     }
     "Frame capture" true {
         CaptureCamera Check, "Look for the camera", 1, 0, 1, "", "Searches the game's upload buffers for projection matrices during a capture. The game stands still for a moment.";
+        CaptureReads Check, "What draws read (from the next start)", 1, 0, 1, "", "Follows the game's descriptor tables, so that a capture can say which constants and textures each kind of draw uses, and where objects stand. Costs a little on the processor. Off once a game's profile is done.";
         CaptureKey Key, "Key", 0x71, 0x70, 0x7B, "", "Writes one frame's passes to claudetracing_frame_N.txt next to the add-on.";
     }
 }

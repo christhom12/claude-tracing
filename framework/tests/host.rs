@@ -1,6 +1,6 @@
 //! Runs the whole add-on against a stand-in for ReShade: objects with virtual tables like ReShade's, the exported
 //! functions, and one made-up frame. What this can't show is whether the real ReShade and a real game agree.
-use claude_tracing::reshade::{Exports, InputElement, Obj, PipelineSubobject, ResourceDesc, ShaderDesc, event, kind, stage, usage};
+use claude_tracing::reshade::{BufferRange, Exports, InputElement, Obj, PipelineSubobject, ResourceDesc, ShaderDesc, TableCopy, TableUpdate, event, kind, stage, usage};
 use claude_tracing::{capture::crc32, settings, start};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -177,6 +177,22 @@ fn a_whole_session() {
     pipeline(13, &[(6, b"reflections cs")]);
     pipeline(12, &[(1, b"screen vs"), (5, b"tonemap ps")]);
 
+    // Set 900: the constants with an offset per draw, and a texture. Set 901 is a copy of its texture alone.
+    let range = BufferRange { buffer: 5, offset: 0, size: 256 };
+    let view = 107u64;
+    let updates = [
+        TableUpdate { table: 900, binding: 0, array_offset: 0, count: 1, kind: 8, descriptors: (&raw const range).cast() },
+        TableUpdate { table: 900, binding: 1, array_offset: 0, count: 1, kind: 2, descriptors: (&raw const view).cast() },
+    ];
+    send!(UPDATE_DESCRIPTOR_TABLES, (Obj, u32, *const TableUpdate) -> bool, device, 2, updates.as_ptr());
+    let copy = TableCopy { source: 900, source_binding: 1, source_array: 0, dest: 901, dest_binding: 2, dest_array: 0, count: 1 };
+    send!(COPY_DESCRIPTOR_TABLES, (Obj, u32, *const TableCopy) -> bool, device, 1, &copy);
+    // Two objects' places at +2048 and +2304: three rows, the position at their ends.
+    for (k, x) in [(0, 10.0f32), (1, 20.0)] {
+        for (i, v) in [(0, 1.0), (3, x), (5, 1.0), (7, 2.0), (10, 1.0), (11, -30.0)] {
+            upload[(2048 + k * 256) / 4 + i] = v;
+        }
+    }
     let targets = |color: u64, depth: u64| send!(BIND_RENDER_TARGETS, (Obj, u32, *const u64, u64), list, 1, &(color + 100), if depth == 0 { 0 } else { depth + 100 });
     let bind = |stages: u32, p: u64| send!(BIND_PIPELINE, (Obj, u32, u64), list, stages, p);
     let barrier = |r: u64, to: u32| send!(BARRIER, (Obj, u32, *const u64, *const u32, *const u32), list, 1, &r, &0, &to);
@@ -186,7 +202,9 @@ fn a_whole_session() {
         bind(0x7FFF_FFFF, 10);
         send!(BIND_INDEX_BUFFER, (Obj, u64, u64, u32), list, 6, 0, 2);
         send!(BIND_VERTEX_BUFFERS, (Obj, u32, u32, *const u64, *const u64, *const u32), list, 0, 1, &6, &4096, &32);
-        for first in [0, 300, 300] {
+        send!(PUSH_CONSTANTS, (Obj, u32, u64, u32, u32, u32, *const u32), list, stage::SHADER_GRAPHICS, 0, 0, 1, 2, [7u32, 1.5f32.to_bits()].as_ptr());
+        for (first, own) in [(0, 2048u32), (300, 2304), (300, 2304)] {
+            send!(BIND_DESCRIPTOR_TABLES, (Obj, u32, u64, u32, u32, *const u64, u32, *const u32), list, stage::SHADER_GRAPHICS, 0, 0, 2, [900u64, 901].as_ptr(), 1, &own);
             assert!(!send!(DRAW_INDEXED, (Obj, u32, u32, u32, i32, u32) -> bool, list, 300, 2, first, 0, 0));
         }
         send!(DRAW_OR_DISPATCH_INDIRECT, (Obj, u32, u64, u64, u32, u32) -> bool, list, 2, 6, 0, 7, 20);
@@ -228,6 +246,11 @@ fn a_whole_session() {
         format!("{:08x} pass 1, writes 1280x540 rgba16f", crc32(b"reflections cs")),
         "+ 0x400: row vectors, vertical view 50.0 degrees, near 0.100, far infinite, jitter 0.000200 0.000000".into(),
         "made readable: 2560x1080 r11g11b10f".into(),
+        "-- command list 1".into(),
+        "push constants, 12 bytes: 0 7 1.5000".into(),
+        "set 0 binding 0: buffer 5 +2048, 256 bytes\n        +0: OBJECT at 10.000 2.000 -30.000, scale 1.000, 3 rows".into(),
+        "+0: OBJECT at 20.000 2.000 -30.000".into(),
+        "set 0 binding 1: 1280x540 rgba16f\n      set 1 binding 2: 1280x540 rgba16f".into(),
     ] {
         assert!(report.contains(&part), "missing: {part}");
     }

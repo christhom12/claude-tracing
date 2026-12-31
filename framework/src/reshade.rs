@@ -23,10 +23,15 @@ pub mod event {
     pub const UNMAP_BUFFER_REGION: u32 = 21;
     pub const INIT_PIPELINE: u32 = 26;
     pub const DESTROY_PIPELINE: u32 = 28;
+    pub const COPY_DESCRIPTOR_TABLES: u32 = 32;
+    pub const UPDATE_DESCRIPTOR_TABLES: u32 = 33;
     pub const BARRIER: u32 = 38;
     pub const BEGIN_RENDER_PASS: u32 = 39;
     pub const BIND_RENDER_TARGETS: u32 = 41;
     pub const BIND_PIPELINE: u32 = 42;
+    pub const PUSH_CONSTANTS: u32 = 46;
+    pub const PUSH_DESCRIPTORS: u32 = 47;
+    pub const BIND_DESCRIPTOR_TABLES: u32 = 48;
     pub const BIND_INDEX_BUFFER: u32 = 49;
     pub const BIND_VERTEX_BUFFERS: u32 = 50;
     pub const DRAW: u32 = 52;
@@ -35,6 +40,7 @@ pub mod event {
     pub const DRAW_OR_DISPATCH_INDIRECT: u32 = 55;
     pub const RESET_COMMAND_LIST: u32 = 70;
     pub const EXECUTE_COMMAND_LIST: u32 = 72;
+    pub const EXECUTE_SECONDARY: u32 = 73;
     pub const PRESENT: u32 = 74;
     pub const RESHADE_PRESENT: u32 = 75;
 }
@@ -50,6 +56,9 @@ pub mod stage {
     pub const VERTEX: u32 = 0x8;
     pub const PIXEL: u32 = 0x80;
     pub const COMPUTE: u32 = 0x800;
+    /// Descriptors and constants are bound by `shader_stage`, which counts otherwise than `pipeline_stage` above.
+    pub const SHADER_COMPUTE: u32 = 0x20;
+    pub const SHADER_GRAPHICS: u32 = 0xDF;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +128,43 @@ pub struct ShaderDesc {
     pub spec_constant_values: *const u32,
 }
 
+pub mod descriptor {
+    pub const SAMPLER_AND_VIEW: u32 = 1;
+}
+/// `descriptor_table_update`
+#[repr(C)]
+pub struct TableUpdate {
+    pub table: u64,
+    pub binding: u32,
+    pub array_offset: u32,
+    pub count: u32,
+    pub kind: u32,
+    /// An array of `count` views, `SamplerAndView` or `BufferRange`, by `kind`.
+    pub descriptors: *const c_void,
+}
+/// `descriptor_table_copy`
+#[repr(C)]
+pub struct TableCopy {
+    pub source: u64,
+    pub source_binding: u32,
+    pub source_array: u32,
+    pub dest: u64,
+    pub dest_binding: u32,
+    pub dest_array: u32,
+    pub count: u32,
+}
+#[repr(C)]
+pub struct SamplerAndView {
+    pub sampler: u64,
+    pub view: u64,
+}
+#[repr(C)]
+pub struct BufferRange {
+    pub buffer: u64,
+    pub offset: u64,
+    pub size: u64,
+}
+
 /// `input_element`: one part of a vertex.
 #[repr(C)]
 pub struct InputElement {
@@ -144,6 +190,7 @@ const _: () = {
     assert!(size_of::<ResourceDesc>() == 48 && std::mem::offset_of!(ResourceDesc, format) == 20);
     assert!(std::mem::offset_of!(ResourceDesc, heap) == 32 && std::mem::offset_of!(ResourceDesc, usage) == 36);
     assert!(size_of::<PipelineSubobject>() == 16 && size_of::<ShaderDesc>() == 48 && size_of::<InputElement>() == 40 && size_of::<RenderPassTarget>() == 32);
+    assert!(size_of::<TableUpdate>() == 32 && size_of::<TableCopy>() == 40 && size_of::<BufferRange>() == 24 && size_of::<SamplerAndView>() == 16);
 };
 
 /// Any object of ReShade's: a pointer to a pointer to its virtual table.
@@ -194,6 +241,12 @@ impl Obj {
         vcall!(self, 40, fn(u32, *mut c_void) -> bool, 3, (&raw mut v).cast());
         vcall!(self, 40, fn(u32, *mut c_void) -> bool, 4, (&raw mut d).cast());
         (v, d)
+    }
+    /// Of a device: the heap a table's binding lies in, and its place there. For Direct3D 12.
+    pub fn heap_place(self, table: u64, binding: u32, array: u32) -> (u64, u32) {
+        let (mut heap, mut place) = (0u64, 0u32);
+        vcall!(self, 27, fn(u64, u32, u32, *mut u64, *mut u32) -> (), table, binding, array, &mut heap, &mut place);
+        (heap, place)
     }
     /// Of an effect runtime: the size of the picture.
     pub fn screen_size(self, w: &mut u32, h: &mut u32) {

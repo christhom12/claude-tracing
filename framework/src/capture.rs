@@ -110,7 +110,7 @@ pub fn roles(passes: &[Pass], res: &Resources, screen: (u32, u32)) -> Vec<Option
 
 fn format_name(f: u32) -> String {
     let known = [
-        (2, "rgba32f"), (10, "rgba16f"), (11, "rgba16"), (16, "rg32f"), (19, "r32g8x24"), (20, "d32fs8"), (24, "rgb10a2"), (26, "r11g11b10f"), (27, "rgba8_typeless"),
+        (2, "rgba32f"), (6, "rgb32f"), (13, "rgba16s"), (31, "rgba8s"), (30, "rgba8u"), (37, "rg16s"), (12, "rgba16u"), (10, "rgba16f"), (11, "rgba16"), (16, "rg32f"), (19, "r32g8x24"), (20, "d32fs8"), (24, "rgb10a2"), (26, "r11g11b10f"), (27, "rgba8_typeless"),
         (28, "rgba8"), (29, "rgba8_srgb"), (34, "rg16f"), (35, "rg16"), (39, "r32_typeless"), (40, "d32f"), (41, "r32f"), (42, "r32u"), (44, "r24g8"), (45, "d24s8"),
         (49, "rg8"), (54, "r16f"), (55, "d16"), (56, "r16"), (57, "r16u"), (61, "r8"), (62, "r8u"), (67, "rgb9e5"), (71, "bc1"), (72, "bc1_srgb"), (77, "bc3"),
         (78, "bc3_srgb"), (80, "bc4"), (83, "bc5"), (87, "bgra8"), (91, "bgra8_srgb"), (95, "bc6h"), (98, "bc7"), (99, "bc7_srgb"),
@@ -135,7 +135,25 @@ pub fn describe(d: &ResourceDesc) -> String {
     s
 }
 
+/// What is known of the shaders and vertices of the game, by the CRC32 of the shader's code.
+#[derive(Default)]
+pub struct Notes {
+    pub interface: HashMap<u32, String>,
+    /// By vertex shader; one can be used with several.
+    pub vertices: HashMap<u32, HashSet<String>>,
+}
+pub fn describe_vertices(e: &[crate::reshade::InputElement]) -> String {
+    let part = |e: &crate::reshade::InputElement| {
+        // SAFETY: ReShade passes a string or nothing.
+        let name = if e.semantic.is_null() { String::new() } else { format!(" {}{}", unsafe { std::ffi::CStr::from_ptr(e.semantic) }.to_string_lossy(), e.semantic_index) };
+        let instances = if e.per_instances > 0 { " per instance" } else { "" };
+        format!("in {}{name} = buffer {} of {} bytes, +{} {}{instances}", e.location, e.buffer, e.stride, e.offset, format_name(e.format))
+    };
+    e.iter().map(part).collect::<Vec<_>>().join("; ")
+}
+
 pub struct Report<'a> {
+    pub notes: &'a Notes,
     pub passes: &'a [Pass],
     pub resources: &'a Resources,
     pub screen: (u32, u32),
@@ -178,6 +196,32 @@ impl Report<'_> {
             }
             s.push('\n');
         }
+        // How the scene's vertices become positions, and what the passes in question read.
+        let mut draws: HashMap<(u32, u32), u32> = HashMap::new();
+        scene().for_each(|p| *draws.entry((p.shaders.vs, p.shaders.ps)).or_default() += p.draws + p.indirect);
+        let mut draws: Vec<_> = draws.into_iter().collect();
+        draws.sort_by_key(|&(k, n)| (std::cmp::Reverse(n), k));
+        let of_scene = draws.iter().take(24).flat_map(|&((vs, ps), n)| [(vs, format!("VS of {n} draws")), (ps, format!("PS of {n} draws"))]);
+        let asked = self.passes.iter().zip(&roles).filter(|(_, r)| matches!(r, Some(Role::TonemapCandidate | Role::VolumetricCandidate | Role::ScreenSpaceCandidate)));
+        let asked = asked.map(|(p, r)| (if p.compute { p.shaders.cs } else { p.shaders.ps }, format!("{:?}", r.unwrap())));
+        // Compute passes that no rule has placed can still be the game's lighting.
+        let other = self.passes.iter().zip(&roles).filter(|(p, r)| p.compute && r.is_none()).map(|(p, _)| (p.shaders.cs, "other compute".into()));
+        let _ = writeln!(s, "SHADERS (what they take in and give out)");
+        let mut seen = HashSet::new();
+        for (crc, what) in of_scene.chain(asked).chain(other) {
+            if crc == 0 || !seen.insert(crc) {
+                continue;
+            }
+            let _ = writeln!(s, "  {crc:08x} {what}");
+            let mut vertices: Vec<_> = self.notes.vertices.get(&crc).into_iter().flatten().collect();
+            vertices.sort();
+            vertices.iter().take(4).for_each(|v| s.push_str(&format!("    vertices: {v}\n")));
+            match self.notes.interface.get(&crc) {
+                Some(t) if !t.is_empty() => t.lines().for_each(|l| s.push_str(&format!("    {l}\n"))),
+                _ => s.push_str("    not readable\n"),
+            }
+        }
+        s.push('\n');
         let _ = writeln!(s, "CAMERA\n{}\nPASSES", if self.camera.is_empty() { "  not looked for\n" } else { &self.camera });
         for (i, (p, role)) in self.passes.iter().zip(&roles).enumerate() {
             let _ = write!(s, "{i:4} ");

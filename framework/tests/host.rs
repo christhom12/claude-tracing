@@ -1,6 +1,6 @@
 //! Runs the whole add-on against a stand-in for ReShade: objects with virtual tables like ReShade's, the exported
 //! functions, and one made-up frame. What this can't show is whether the real ReShade and a real game agree.
-use claude_tracing::reshade::{Exports, Obj, PipelineSubobject, ResourceDesc, ShaderDesc, event, kind, stage, usage};
+use claude_tracing::reshade::{Exports, InputElement, Obj, PipelineSubobject, ResourceDesc, ShaderDesc, event, kind, stage, usage};
 use claude_tracing::{capture::crc32, settings, start};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -160,7 +160,10 @@ fn a_whole_session() {
 
     let pipeline = |id: u64, shaders: &[(u32, &'static [u8])]| {
         let d: Vec<_> = shaders.iter().map(|s| ShaderDesc { code: s.1.as_ptr(), code_size: s.1.len(), entry_point: null(), spec_constants: 0, spec_constant_ids: null(), spec_constant_values: null() }).collect();
-        let subs: Vec<_> = shaders.iter().zip(&d).map(|(s, d)| PipelineSubobject { kind: s.0, count: 1, data: (&raw const *d).cast() }).collect();
+        let mut subs: Vec<_> = shaders.iter().zip(&d).map(|(s, d)| PipelineSubobject { kind: s.0, count: 1, data: (&raw const *d).cast() }).collect();
+        let part = |location, format, offset, per_instances| InputElement { location, semantic: c"POSITION".as_ptr(), semantic_index: 0, format, buffer: 0, offset, stride: 32, per_instances };
+        let layout = [part(0, 6, 0, 0), part(4, 13, 24, 1)];
+        subs.push(PipelineSubobject { kind: 7, count: 2, data: layout.as_ptr().cast() });
         send!(INIT_PIPELINE, (Obj, u64, u32, *const PipelineSubobject, u64), device, 0, subs.len() as u32, subs.as_ptr(), id);
     };
     pipeline(10, &[(1, b"scene vs"), (5, b"scene ps")]);
@@ -212,6 +215,8 @@ fn a_whole_session() {
         "Back buffer 5120x2160".into(),
         "3 draws, 2 meshes, 600 triangles, 3 instanced draws, 7 indirect draws".into(),
         "32 bytes x2".into(),
+        "vertices: in 0 POSITION0 = buffer 0 of 32 bytes, +0 rgb32f; in 4 POSITION0 = buffer 0 of 32 bytes, +24 rgba16s per instance".into(),
+        format!("{:08x} VS of 10 draws", crc32(b"scene vs")),
         format!("{:08x} pass 3, writes 5120x2160 rgb10a2", crc32(b"tonemap ps")),
         format!("{:08x} pass 2, writes 160x68x128 3D rgba16f", crc32(b"fog cs")),
         format!("{:08x} pass 1, writes 1280x540 rgba16f", crc32(b"reflections cs")),
@@ -237,18 +242,27 @@ fn a_whole_session() {
     PRESS.with_borrow_mut(|p| *p = "Test the graphics card".into());
     WINDOW.get().unwrap()(runtime);
     PRESS.with_borrow_mut(String::clear);
-    let test = dir.join("claudetracing_gputest.txt");
-    for _ in 0..200 {
+    if cfg!(windows) {
+        // This stand-in's device isn't a real one, and the hook never saw it: refused with the reason, nothing touched.
+        // lab/tests/windows.rs has the real devices.
         frame();
-        assert!(test.exists() || dir.join("claudetracing_running.txt").exists(), "a crash now must be noticed at the next start");
-        if test.exists() {
-            break;
+        WINDOW.get().unwrap()(runtime);
+        SHOWN.with_borrow(|t| assert!(t.iter().any(|t| t.starts_with("Not run: ray tracing isn't switched on")), "{t:?}"));
+        assert!(!dir.join("claudetracing_gputest.txt").exists());
+    } else {
+        let test = dir.join("claudetracing_gputest.txt");
+        for _ in 0..200 {
+            frame();
+            assert!(test.exists() || dir.join("claudetracing_running.txt").exists(), "a crash now must be noticed at the next start");
+            if test.exists() {
+                break;
+            }
         }
+        let result = std::fs::read_to_string(&test).expect("a report");
+        println!("{result}");
+        assert!(result.contains("ray tracing works on this device") && result.contains("80 x 45") && !result.contains("WRONG"));
+        assert_eq!(result.matches(" ms a frame").count(), settings::PRESETS.len());
     }
-    let result = std::fs::read_to_string(&test).expect("a report");
-    println!("{result}");
-    assert!(result.contains("ray tracing works on this device") && result.contains("80 x 45") && !result.contains("WRONG"));
-    assert_eq!(result.matches(" ms a frame").count(), settings::PRESETS.len());
     assert!(!dir.join("claudetracing_running.txt").exists());
 
     // Ends without leaving anything behind.

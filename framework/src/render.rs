@@ -174,7 +174,7 @@ pub struct Target {
     denoised: Option<usize>,
 }
 /// Bytes per pixel: the light, then what the denoiser has two of each of.
-const PIXEL: [u64; 4] = [16, 48, 48, 32];
+const PIXEL: [u64; 4] = [16, 16, 16, 8];
 impl Target {
     pub fn bytes((width, height): (u32, u32), denoiser: bool) -> u64 {
         (width * height) as u64 * (PIXEL[0] + if denoiser { 2 * (PIXEL[1] + PIXEL[2] + PIXEL[3]) } else { 0 })
@@ -347,14 +347,16 @@ impl Renderer {
 
     /// The light at each pixel, denoised if the frame was.
     pub fn read(&self, t: &Target) -> Vec<Vec3> {
-        let (from, stride) = t.denoised.map_or((&t.light, 4), |i| (&t.filter[i], 8));
-        self.read_back(from, stride)
+        let Some(i) = t.denoised else { return self.read_traced(t) };
+        let half = |v: u32| half::f16::from_bits(v as u16).to_f32();
+        bytemuck::cast_slice::<u8, [u32; 2]>(&self.read_back(&t.filter[i])).iter().map(|p| vec3(half(p[0]), half(p[0] >> 16), half(p[1]))).collect()
     }
-    /// The light as traced.
+    /// The light as traced: a sum, and the number of frames in it.
     pub fn read_traced(&self, t: &Target) -> Vec<Vec3> {
-        self.read_back(&t.light, 4)
+        bytemuck::cast_slice::<u8, [f32; 4]>(&self.read_back(&t.light)).iter().map(|p| vec3(p[0], p[1], p[2]) / p[3]).collect()
     }
-    fn read_back(&self, from: &wgpu::Buffer, stride: usize) -> Vec<Vec3> {
+    /// Empty if the card failed; `fault` says why.
+    fn read_back(&self, from: &wgpu::Buffer) -> Vec<u8> {
         let size = from.size();
         let back = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: U::MAP_READ | U::COPY_DST, mapped_at_creation: false });
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -362,10 +364,7 @@ impl Renderer {
         self.queue.submit([encoder.finish()]);
         back.slice(..).map_async(wgpu::MapMode::Read, |_| ());
         self.wait();
-        let Ok(data) = back.slice(..).get_mapped_range() else { return vec![] };
-        // Light: a sum and its count. Denoised: the finished light, then what the filter keeps.
-        let pixels = bytemuck::cast_slice::<u8, f32>(&data);
-        pixels.chunks_exact(stride).map(|p| Vec3::new(p[0], p[1], p[2]) / if stride == 4 { p[3] } else { 1.0 }).collect()
+        back.slice(..).get_mapped_range().map(|d| d.to_vec()).unwrap_or_default()
     }
 
     /// The average light at each pixel after `frames` frames.

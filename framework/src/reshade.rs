@@ -106,6 +106,7 @@ pub mod subobject {
     pub const VERTEX_SHADER: u32 = 1;
     pub const PIXEL_SHADER: u32 = 5;
     pub const COMPUTE_SHADER: u32 = 6;
+    pub const INPUT_LAYOUT: u32 = 7;
 }
 
 #[repr(C)]
@@ -118,6 +119,20 @@ pub struct ShaderDesc {
     pub spec_constant_values: *const u32,
 }
 
+/// `input_element`: one part of a vertex.
+#[repr(C)]
+pub struct InputElement {
+    pub location: u32,
+    pub semantic: *const c_char,
+    pub semantic_index: u32,
+    pub format: u32,
+    pub buffer: u32,
+    pub offset: u32,
+    pub stride: u32,
+    /// 0: one per vertex. Otherwise one per so many instances.
+    pub per_instances: u32,
+}
+
 /// Shared by colour targets and depth: both are 32 bytes and begin with the view.
 #[repr(C)]
 pub struct RenderPassTarget {
@@ -128,7 +143,7 @@ pub struct RenderPassTarget {
 const _: () = {
     assert!(size_of::<ResourceDesc>() == 48 && std::mem::offset_of!(ResourceDesc, format) == 20);
     assert!(std::mem::offset_of!(ResourceDesc, heap) == 32 && std::mem::offset_of!(ResourceDesc, usage) == 36);
-    assert!(size_of::<PipelineSubobject>() == 16 && size_of::<ShaderDesc>() == 48 && size_of::<RenderPassTarget>() == 32);
+    assert!(size_of::<PipelineSubobject>() == 16 && size_of::<ShaderDesc>() == 48 && size_of::<InputElement>() == 40 && size_of::<RenderPassTarget>() == 32);
 };
 
 /// Any object of ReShade's: a pointer to a pointer to its virtual table.

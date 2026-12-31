@@ -23,6 +23,7 @@ impl Lab {
     pub fn new() -> Self {
         let dx12 = std::env::var("LAB_API").is_ok_and(|v| v == "dx12");
         let (renderer, card) = claude_tracing::device::own(dx12, dx12, std::env::var("LAB_DXC").ok()).expect("a card with ray queries, or a software one (mesa-vulkan-drivers on Linux)");
+        assert_eq!(renderer.fault(), None);
         Self { renderer, card }
     }
 }

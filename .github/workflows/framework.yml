@@ -43,7 +43,7 @@ jobs:
           echo "LAB_DXC=$(cygpath -w "$(find "$PWD/sdk" -ipath '*x64*' -name dxcompiler.dll | head -1)")" >> "$GITHUB_ENV"
           echo "LAB_API=dx12" >> "$GITHUB_ENV"
       - name: Path tracer and denoiser on Direct3D 12
-        run: cargo test --release -p lab --test physics --test denoiser -- --nocapture --test-threads=2
+        run: cargo test --release -p lab --test physics --test denoiser --test shader_info -- --nocapture --test-threads=2
       - name: In the part of the game, Direct3D 12
         run: cargo test --release -p lab --test windows on_the_games -- --nocapture
       - name: In the part of the game, Vulkan through the hook

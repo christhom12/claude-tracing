@@ -20,6 +20,7 @@ pub mod profile;
 pub mod render;
 pub mod reshade;
 pub mod settings;
+pub mod shader_info;
 pub mod shine;
 pub mod vulkan;
 pub mod world;
@@ -73,6 +74,7 @@ struct Game {
     memory: memory::Tracker,
 }
 static GAME: LazyLock<RwLock<Game>> = LazyLock::new(Default::default);
+static NOTES: LazyLock<Mutex<capture::Notes>> = LazyLock::new(Default::default);
 static PIPELINES: LazyLock<RwLock<HashMap<u64, Shaders>>> = LazyLock::new(Default::default);
 fn game() -> std::sync::RwLockReadGuard<'static, Game> {
     GAME.read().unwrap_or_else(|e| e.into_inner())
@@ -108,6 +110,7 @@ extern "C" fn on_destroy_device(device: Obj) {
     if DEVICE.compare_exchange(device.0 as usize, 0, Relaxed, Relaxed).is_ok() {
         *game_mut() = Game::default();
         PIPELINES.write().unwrap_or_else(|e| e.into_inner()).clear();
+        *lock(&NOTES) = Default::default();
     }
 }
 extern "C" fn on_init_resource(device: Obj, desc: *const ResourceDesc, _: *const c_void, _: u32, resource: u64) {
@@ -163,19 +166,33 @@ extern "C" fn on_init_pipeline(device: Obj, _layout: u64, count: u32, subobjects
         return;
     }
     let mut s = Shaders::default();
-    // SAFETY: ReShade passes `count` subobjects; those of the shader kinds point to a ShaderDesc.
+    let mut layout = String::new();
+    // SAFETY: ReShade passes `count` subobjects, whose kind says what they point to.
     for o in unsafe { std::slice::from_raw_parts(subobjects, count as usize) } {
         let slot = match o.kind {
             subobject::VERTEX_SHADER => &mut s.vs,
             subobject::PIXEL_SHADER => &mut s.ps,
             subobject::COMPUTE_SHADER => &mut s.cs,
+            subobject::INPUT_LAYOUT => {
+                layout = capture::describe_vertices(unsafe { slice(o.data.cast(), o.count) });
+                continue;
+            }
             _ => continue,
         };
-        if let Some(d) = unsafe { o.data.cast::<ShaderDesc>().as_ref() } {
-            if !d.code.is_null() {
-                *slot = capture::crc32(unsafe { std::slice::from_raw_parts(d.code, d.code_size) });
+        if let Some(d) = unsafe { o.data.cast::<ShaderDesc>().as_ref() }
+            && !d.code.is_null()
+        {
+            let code = unsafe { std::slice::from_raw_parts(d.code, d.code_size) };
+            *slot = capture::crc32(code);
+            // Games make thousands of pipelines from few shaders, and on many threads: each shader is read once, unlocked.
+            if !lock(&NOTES).interface.contains_key(slot) {
+                let text = shader_info::describe(code);
+                lock(&NOTES).interface.insert(*slot, text);
             }
         }
+    }
+    if s.vs != 0 && !layout.is_empty() {
+        lock(&NOTES).vertices.entry(s.vs).or_default().insert(layout);
     }
     if s != Shaders::default() {
         PIPELINES.write().unwrap_or_else(|e| e.into_inner()).insert(pipeline, s);
@@ -405,8 +422,9 @@ fn write_capture(passes: &[Pass], screen: (u32, u32), number: u32, frame: u64, a
     let Some(h) = HOST.get() else { return };
     let g = game();
     let renodx = if h.renodx.load(Relaxed) { " RenoDX is loaded: formats can be its upgraded ones, and shaders its replacements." } else { "" };
+    let notes = lock(&NOTES);
     let report = capture::Report {
-        passes, resources: &g.resources, screen,
+        notes: &notes, passes, resources: &g.resources, screen,
         head: format!("Claude Tracing {}, {}, {api:?}, frame {frame}, {} runs of draws and dispatches.{renodx}", env!("CARGO_PKG_VERSION"), h.profile.name, passes.len()),
         camera: if settings::on(Id::CaptureCamera) { find_camera(&g, screen) } else { String::new() },
     };

@@ -17,6 +17,7 @@ crate-type = ["cdylib", "rlib"]
 ash = "0.38"
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.30", features = ["bytemuck"] }
+half = "2"
 pollster = "0.4"
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"] }
 

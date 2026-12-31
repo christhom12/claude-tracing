@@ -122,6 +122,7 @@ dependencies = [
  "ash",
  "bytemuck",
  "glam",
+ "half",
  "pollster",
  "wgpu",
  "windows",

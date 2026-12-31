@@ -22,7 +22,7 @@ struct Frame {
 struct Vertex { pos: vec3f, pad0: f32, normal: vec3f, pad1: f32 }
 struct Object { first_index: u32, first_vertex: u32, material: u32, pad: u32 }
 struct Material { albedo: vec3f, roughness: f32, glow: vec3f, metal: f32 }
-struct FirstHit { normal: vec3f, dist: f32, albedo: vec3f, roughness: f32, glow: vec3f, pad: f32 }   // as in denoise.wgsl
+struct FirstHit { dist: f32, normal: u32, albedo_roughness: u32, glow: u32 }   // unpacked in denoise.wgsl
 struct Lamp { pos: vec3f, radius: f32, power: vec3f, pad: f32 }
 
 @group(0) @binding(0) var world: acceleration_structure;
@@ -262,6 +262,21 @@ fn path(from_pos: vec3f, first_dir: vec3f) -> vec3f {
     return sum;
 }
 
+/// Three numbers with one exponent, 9 bits each (as the RGB9E5 format).
+fn to_rgb9e5(c: vec3f) -> u32 {
+    let v = clamp(c, vec3f(0.0), vec3f(65408.0));
+    let top = max(max(v.x, v.y), max(v.z, 1.0 / 65536.0));
+    var e = i32(floor(log2(top))) + 16;
+    if (floor(top / exp2(f32(e - 24)) + 0.5) >= 512.0) { e += 1; }
+    let n = vec3u(floor(v / exp2(f32(e - 24)) + 0.5));
+    return n.x | (n.y << 9u) | (n.z << 18u) | (u32(e) << 27u);
+}
+fn folded(n: vec3f) -> u32 {   // a direction as two numbers (octahedron)
+    let p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    let q = (1.0 - abs(p.yx)) * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
+    return pack2x16snorm(select(q, p, n.z >= 0.0));
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     if (id.x >= f.width || id.y >= f.height) { return; }
@@ -282,7 +297,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             let v = -normalize(first.pos - f.eye);
             var gives = s.albedo;   // of the light that arrives, how much is seen: blurring without it keeps patterns sharp
             if (s.shiny) { let sh = shine(s, dot(first.normal, v)); gives = s.albedo * (1.0 - sh) + sh; }
-            o = FirstHit(first.normal, first_dist, max(gives, vec3f(0.001)), select(1.0, m.roughness, s.shiny), m.glow, 0.0);
+            o = FirstHit(first_dist, folded(first.normal), pack4x8unorm(vec4f(sqrt(gives), select(1.0, m.roughness, s.shiny))), to_rgb9e5(m.glow));
         }
         first_hits[at] = o;
     }

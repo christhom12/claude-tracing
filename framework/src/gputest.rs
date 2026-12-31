@@ -1,14 +1,27 @@
 //! The graphics test: does ray tracing work on this card and device, are its answers right, and how fast is each preset?
 //! It draws a made-up scene into memory of its own, so the game's picture isn't touched. One small step per frame, each far
 //! shorter than the two seconds after which Windows takes a card for hung.
-use crate::render::{Mesh, Renderer, Scene, Target, World, matt, yard};
-use crate::settings::{self, PRESETS, TraceSettings};
+use crate::render::{Mesh, Renderer, Scene, Target, World, matt, pond, yard};
+use crate::settings::{self, FLAG_CAUSTICS, FLAG_WATER, PRESETS, TraceSettings};
 use glam::{Vec3, vec3};
 use std::time::Instant;
 
 /// A preset whose frame would take longer than this isn't run at full size.
 const LONGEST_MS: f32 = 250.0;
 const FRAMES: u32 = 16;
+
+/// What is run for its speed, here and in the safe test: each preset, and water, which no preset switches on.
+pub const PARTS: usize = PRESETS_LEN + 1;
+const PRESETS_LEN: usize = 4;
+pub fn part(i: usize) -> (&'static str, TraceSettings, Scene) {
+    match PRESETS.get(i) {
+        Some(p) => (p.name, of_preset(i), yard()),
+        None => {
+            let p = of_preset(1);
+            ("Balanced, water, caustics", TraceSettings { flags: p.flags | FLAG_WATER | FLAG_CAUSTICS, ..p }, pond())
+        }
+    }
+}
 
 enum Step {
     Right(usize),
@@ -19,7 +32,7 @@ enum Step {
 pub struct Test {
     step: Step,
     size: (u32, u32),
-    running: Option<(World, Target, TraceSettings, f32)>,
+    running: Option<(World, Target, TraceSettings, Scene, f32)>,
     pub report: String,
     pub passed: bool,
     /// Milliseconds a frame for each preset; none for those too slow to run.
@@ -61,7 +74,7 @@ impl Test {
     pub fn progress(&self) -> f32 {
         match self.step {
             Step::Right(i) => i as f32 * 0.05,
-            Step::Speed(p, n) => 0.15 + 0.85 * (p as f32 + n as f32 / FRAMES as f32) / PRESETS.len() as f32,
+            Step::Speed(p, n) => 0.15 + 0.85 * (p as f32 + n as f32 / FRAMES as f32) / PARTS as f32,
             Step::Done => 1.0,
         }
     }
@@ -82,7 +95,7 @@ impl Test {
                 }
                 None => Step::Speed(0, 0),
             },
-            Step::Speed(p, _) if p >= PRESETS.len() => {
+            Step::Speed(p, _) if p >= PARTS => {
                 self.say(format!("Result: {}", if self.passed { "ray tracing works on this device" } else { "FAILED, see above" }));
                 Step::Done
             }
@@ -94,7 +107,7 @@ impl Test {
 
     /// A sixteenth of the pixels first: that says how long the whole would take.
     fn begin(&mut self, r: &Renderer, p: usize) -> Step {
-        let (set, scene) = (of_preset(p), yard());
+        let (name, set, scene) = part(p);
         let world = r.world(&scene);
         let mut small = r.target((self.size.0 / 4).max(1), (self.size.1 / 4).max(1), true);
         let time = |t: &mut Target| {
@@ -106,20 +119,19 @@ impl Test {
         time(&mut small);
         let guess = time(&mut small).min(time(&mut small)) * 16.0;
         if guess > LONGEST_MS {
-            self.say(format!("{:<13} about {guess:.0} ms a frame, too slow to run whole", PRESETS[p].name));
+            self.say(format!("{name:<26} about {guess:.0} ms a frame, too slow to run whole"));
             self.speeds.push(None);
             return Step::Speed(p + 1, 0);
         }
-        self.running = Some((world, r.target(self.size.0, self.size.1, true), set, 0.0));
+        self.running = Some((world, r.target(self.size.0, self.size.1, true), set, scene, 0.0));
         Step::Speed(p, 1)
     }
     fn measure(&mut self, r: &Renderer, p: usize, n: u32) -> Step {
-        let Some((world, target, set, sum)) = &mut self.running else { return Step::Speed(p + 1, 0) };
+        let Some((world, target, set, scene, sum)) = &mut self.running else { return Step::Speed(p + 1, 0) };
         // The camera moves, as in a game: a still picture would flatter the denoiser.
-        let mut scene = yard();
-        scene.eye.x += n as f32 * 0.03;
+        scene.eye.x += 0.03;
         let from = Instant::now();
-        r.frame(world, &scene, set, target, true);
+        r.frame(world, scene, set, target, true);
         r.wait();
         if n > 2 {
             *sum += from.elapsed().as_secs_f32() * 1000.0;
@@ -132,10 +144,19 @@ impl Test {
         self.running = None;
         self.passed &= whole;
         self.speeds.push(whole.then_some(ms));
-        self.say(format!("{:<13} {ms:7.2} ms a frame with the built-in denoiser, {} MB{}", PRESETS[p].name, Target::bytes(self.size, true) >> 20, if whole { "" } else { ", BROKEN PIXELS" }));
+        self.say(format!("{:<26} {ms:7.2} ms a frame with the built-in denoiser, {} MB{}", part(p).0, Target::bytes(self.size, true) >> 20, if whole { "" } else { ", BROKEN PIXELS" }));
         Step::Speed(p + 1, 0)
     }
 }
-pub fn of_preset(i: usize) -> TraceSettings {
+fn of_preset(i: usize) -> TraceSettings {
     settings::trace_settings(|id| settings::preset_value(&PRESETS[i], id))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_preset_is_a_part() {
+        assert_eq!(super::PRESETS_LEN, super::PRESETS.len());
+        assert!((0..super::PARTS).all(|i| super::part(i).2.things.len() > 2));
+    }
 }

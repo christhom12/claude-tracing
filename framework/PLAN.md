@@ -7,8 +7,18 @@ strength, and can be compared with the original at one press.
 "Engine rewrite" here means new Rust code that takes over parts of the renderer from inside the add-on. The game's code
 isn't copied or decompiled, and its simulation, scripts and streaming stay its own.
 
+## The first evening at the PC
+In this order; each step only makes sense when the one before went well. Story mode, and a copy of the saves first.
+1. `claudetracing-check.exe`, without the game. Sends back `claudetracing_check.txt`.
+2. RDR2 on Vulkan with the add-on and no ReShade effect. Does it start, does the window open? `claudetracing.log`.
+3. Captures with F2: outdoors by day, a town at night, fog, water, mud, indoors, a cutscene, the map, the journal.
+4. The memory comparison of section 1.
+5. Tick "Ray tracing in the game's device", start the game again. If that crashes, the next start switches it off itself.
+6. "Test the graphics card", then, standing still, "Whole safe test". `claudetracing_safetest.txt`.
+7. The same with Direct3D 12, and with RenoDX.
+
 ## 1. See the frame (needs the game)
-- [ ] Load 0.1 in RDR2, on Vulkan and on Direct3D 12, with and without RenoDX.
+- [ ] Load 0.2 in RDR2, on Vulkan and on Direct3D 12, with and without RenoDX.
 - [ ] Linux: the same Windows add-on with ReShade through Proton (the game has no Linux version of its own). What
       Proton supports of Ray Reconstruction and frame generation is still to be found out.
 - [ ] Singularity OS (a Bazzite fork, so Linux) on the test PC: through Proton. Its system files are read-only, so ReShade
@@ -27,7 +37,7 @@ isn't copied or decompiled, and its simulation, scripts and streaming stay its o
 - [ ] Follow the game's draws, also those decided on the card (the capture counts them). What the add-on can't place is
       reported, not silently left out.
 - [ ] Posed characters taken from the game's own vertex work.
-- [ ] Vulkan: ray tracing switched on while the game makes its device, as in the No Man's Sky add-on.
+- [x] Vulkan: ray tracing switched on while the game makes its device (`hook.rs`, `vulkan.rs`). Tested with software cards.
 
 ## 3. Traced light, through the game's own passes
 Where the game already has a pass for an effect, its inputs are used again and its output is replaced. That keeps the
@@ -40,7 +50,7 @@ look, and saves the memory a second set of buffers would take.
       them. Taken from the game's particles as drawn, held in check when many are close together, and gone as soon as they
       are: a flash must not linger in the denoiser.
 - [ ] Reflections by the game's own roughness and normals: mud, puddles, snow, metal.
-- [ ] Water: the game's waves as drawn; traced reflections, refraction and caustics. First find out whether the game
+- [ ] Water: the game's waves as drawn; traced reflections, refraction and caustics (all three work offline). First find out whether the game
       draws caustics of its own, so they aren't there twice.
 - [ ] Volumetrics: the game's own ray march, density and colour, with traced shadows and bounce light in it.
 
@@ -59,7 +69,8 @@ look, and saves the memory a second set of buffers would take.
       levels that change often, plain ray queries for all others.
 
 ## 6. The final test
-One run that covers everything, when the rest is done. RTX 5080, Ryzen 7 9800X3D, Vulkan, 5120x2160, Ray
+The "Whole safe test" button already does this for the presets on a made-up scene (`trial.rs`). When the rest is done,
+each effect becomes a part of it. RTX 5080, Ryzen 7 9800X3D, Vulkan, 5120x2160, Ray
 Reconstruction at 50 % (2560x1080 inside), story mode.
 - It starts with every effect off, and measures that first.
 - Effects are switched on one at a time. For each: frame times (average and the slowest 1 %), video memory, what moved

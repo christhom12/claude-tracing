@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "claude-tracing"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license-file = "../LICENSE"
 description = "Claude Tracing: the general framework for DX12 and Vulkan games, as a ReShade add-on"

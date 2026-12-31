@@ -124,8 +124,13 @@ fn a_whole_session() {
     std::fs::create_dir_all(&dir).unwrap();
     INI.with_borrow_mut(|i| i.insert("LogInterval".into(), "1".into()));
     INI.with_borrow_mut(|i| i.insert("SafeSeconds".into(), "1".into()));
+    // The last start ended in a crash while the game made its device: ray tracing in it stays off this time.
+    INI.with_borrow_mut(|i| i.insert("RtDevice".into(), "1".into()));
+    std::fs::write(dir.join("claudetracing_starting.txt"), "the start with ray tracing in its device").unwrap();
     let exports = Exports { register_addon: register, unregister_addon: unregister, register_event: on_event, register_overlay: overlay, get_config, set_config, imgui_table: imgui };
     assert!(start(std::ptr::null_mut(), exports, dir.clone(), "RDR2.exe"));
+    assert_eq!(INI.with_borrow(|i| i["RtDevice"].clone()), "0");
+    assert!(!dir.join("claudetracing_starting.txt").exists());
 
     let none = Obj(std::ptr::null_mut());
     let device = object(&[(3, vulkan as extern "system" fn(_) -> _ as _), (40, property as extern "system" fn(_, _, _) -> _ as _)], none);
@@ -262,7 +267,7 @@ fn a_whole_session() {
         let result = std::fs::read_to_string(&test).expect("a report");
         println!("{result}");
         assert!(result.contains("ray tracing works on this device") && result.contains("80 x 45") && !result.contains("WRONG"));
-        assert_eq!(result.matches(" ms a frame").count(), settings::PRESETS.len());
+        assert_eq!(result.matches(" ms a frame").count(), claude_tracing::gputest::PARTS);
 
         // The whole safe test: the game alone, every preset beside it, the game alone.
         PRESS.with_borrow_mut(|p| *p = "Whole safe test".into());
@@ -278,7 +283,7 @@ fn a_whole_session() {
         let result = std::fs::read_to_string(dir.join("claudetracing_safetest.txt")).expect("a report");
         println!("{result}");
         assert!(result.contains("Game: Red Dead Redemption 2, Vulkan, back buffer 160 x 90"));
-        assert_eq!(result.lines().filter(|l| l.starts_with("+ ") && (l.contains(" ok") || l.contains("too slow"))).count(), settings::PRESETS.len());
+        assert_eq!(result.lines().filter(|l| l.starts_with("+ ") && (l.contains(" ok") || l.contains("too slow"))).count(), claude_tracing::gputest::PARTS - result.matches("too slow to run whole").count());
         assert!(result.contains("the game alone, afterwards") && result.contains("The video memory was given back."));
     }
     assert!(!dir.join("claudetracing_running.txt").exists());
@@ -296,6 +301,36 @@ fn a_whole_session() {
     claude_tracing::stop();
     let log = std::fs::read_to_string(dir.join("claudetracing.log")).unwrap();
     println!("{log}");
-    assert!(log.contains("card 10de:2c02") && log.contains("[mem] frame") && log.contains("[capture] Frame"));
+    assert!(log.contains("[guard] The game ended during the start with ray tracing") && log.contains("card 10de:2c02") && log.contains("[mem] frame") && log.contains("[capture] Frame"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// With ray tracing asked for: the note is there from the first moment, and goes after enough good frames. In a process
+/// of its own, since the add-on lives once per process.
+#[test]
+fn a_start_with_ray_tracing_is_watched() {
+    if std::env::var("CLAUDETRACING_WATCHED").is_err() {
+        let me = std::env::current_exe().unwrap();
+        let ran = std::process::Command::new(me).args(["a_start_with_ray_tracing_is_watched", "--exact", "--nocapture"]).env("CLAUDETRACING_WATCHED", "1").output().unwrap();
+        assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("claudetracing-watched-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    INI.with_borrow_mut(|i| i.insert("RtDevice".into(), "1".into()));
+    let exports = Exports { register_addon: register, unregister_addon: unregister, register_event: on_event, register_overlay: overlay, get_config, set_config, imgui_table: imgui };
+    assert!(start(std::ptr::null_mut(), exports, dir.clone(), "RDR2.exe"));
+    let note = dir.join("claudetracing_starting.txt");
+    assert!(note.exists());
+    let device = object(&[(3, vulkan as extern "system" fn(_) -> _ as _), (40, property as extern "system" fn(_, _, _) -> _ as _)], Obj(std::ptr::null_mut()));
+    let queue = object(&[], device);
+    send!(INIT_DEVICE, (Obj), device);
+    for i in 0..100 {
+        assert!(note.exists(), "gone after {i} frames");
+        send!(PRESENT, (Obj, Obj, *const c_void, *const c_void, u32, *const c_void), queue, queue, null(), null(), 0, null());
+    }
+    assert!(!note.exists());
+    assert_eq!(INI.with_borrow(|i| i["RtDevice"].clone()), "1", "it worked, so it stays on");
+    claude_tracing::stop();
     std::fs::remove_dir_all(dir).unwrap();
 }

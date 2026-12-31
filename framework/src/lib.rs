@@ -370,6 +370,16 @@ struct Frame {
     last_tick: f64,
     usage: memory::Usage,
 }
+/// Frames that still have to go well before the start with ray tracing counts as one that worked.
+static STARTING: AtomicU64 = AtomicU64::new(0);
+const GOOD_FRAMES: u64 = 100;
+fn started_well() {
+    if STARTING.swap(0, Relaxed) > 0
+        && let Some(h) = HOST.get()
+    {
+        guard::Guard::new(&h.dir, guard::START).end();
+    }
+}
 static FRAMES: LazyLock<Mutex<Frame>> = LazyLock::new(Default::default);
 
 extern "C" fn on_execute(_queue: Obj, cl: Obj) {
@@ -395,6 +405,11 @@ extern "C" fn on_present(queue: Obj, _swapchain: Obj, _: *const c_void, _: *cons
         let size = if screen.0 == 0 { (960, 540) } else { ((screen.0 as f32 * scale) as u32, (screen.1 as f32 * scale) as u32) };
         let about = || format!("Game: {}, {:?}, back buffer {} x {}{}\n", h.profile.name, device.api(), screen.0, screen.1, if h.renodx.load(Relaxed) { ", with RenoDX" } else { "" });
         card::frame(device, queue, size, &used, about, &h.dir).iter().for_each(|l| log(l));
+    }
+    match STARTING.load(Relaxed) {
+        0 => {}
+        1 => started_well(),
+        n => STARTING.store(n - 1, Relaxed),
     }
     let frame = FRAME.fetch_add(1, Relaxed) + 1;
     let mut f = lock(&FRAMES);
@@ -612,12 +627,20 @@ pub fn start(module: *mut c_void, exports: reshade::Exports, dir: PathBuf, exe: 
     let _ = HOST.set(Host { dir, log: Mutex::new(file), profile, renodx: AtomicBool::new(false), start: Instant::now() });
     log(&format!("Claude Tracing {}. Game: {exe}, profile: {}. Window: {}.", env!("CARGO_PKG_VERSION"), profile.name, if api.imgui.is_some() { "yes" } else { "no, this ReShade has another version of it" }));
 
-    if let Some(what) = guard::Guard::new(&HOST.get().unwrap().dir).left_over() {
-        log(&format!("[guard] The game ended during {what} last time. Ray tracing in the game's device is switched off; it can be switched on again in the window."));
-        settings::set(Id::RtDevice as usize, 0.0);
+    let dir = &HOST.get().unwrap().dir;
+    for note in [guard::TEST, guard::START] {
+        if let Some(what) = guard::Guard::new(dir, note).left_over() {
+            log(&format!("[guard] The game ended during {what} last time. Ray tracing in the game's device is switched off; it can be switched on again in the window."));
+            settings::set(Id::RtDevice as usize, 0.0);
+        }
     }
     if settings::on(Id::RtDevice) {
-        switch_on_ray_tracing();
+        if guard::Guard::new(dir, guard::START).begin("the start with ray tracing in its device") {
+            STARTING.store(GOOD_FRAMES, Relaxed);
+            switch_on_ray_tracing();
+        } else {
+            log("[rt] Not switched on: the add-on's folder can't be written to, so a crash couldn't be noticed.");
+        }
     }
 
     macro_rules! on { ($($ev:ident $f:ident as fn($($t:ty),*) $(-> $r:ty)?;)*) => { $(api.on(event::$ev, $f as extern "C" fn($($t),*) $(-> $r)? as *const c_void);)* } }
@@ -653,6 +676,7 @@ pub fn start(module: *mut c_void, exports: reshade::Exports, dir: PathBuf, exe: 
     true
 }
 pub fn stop() {
+    started_well(); // the player quit early: not a crash
     #[cfg(windows)]
     hook::remove();
     if let Some(a) = reshade::api() {

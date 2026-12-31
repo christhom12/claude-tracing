@@ -1,11 +1,11 @@
 //! The renderer inside a running game: put on the game's device when asked for, one step of work per frame, gone when done.
 //! A fault in it ends its own work, not the game, and is written to the log.
 use crate::memory::Usage;
-use crate::render::{Renderer, Scene, Target, World, yard};
+use crate::render::{Renderer, Scene, Target, World};
 use crate::reshade::{GraphicsApi, Obj};
-use crate::settings::{self, Id, PRESETS, TraceSettings};
+use crate::settings::{self, Id, TraceSettings};
 use crate::trial::{Limits, Order, Trial};
-use crate::{gputest::{Test, of_preset}, guard::Guard};
+use crate::{gputest::{PARTS, Test, part}, guard::{Guard, TEST}};
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -38,8 +38,8 @@ enum State {
 struct Load {
     r: Renderer,
     trial: Trial,
-    /// Presets fast enough to be run, in the trial's order.
-    presets: Vec<usize>,
+    /// What is fast enough to be run, in the trial's order.
+    parts: Vec<usize>,
     running: Option<(usize, World, Target, TraceSettings, Scene)>,
     /// The frame before, so that never more than two wait on the card.
     before: Option<wgpu::SubmissionIndex>,
@@ -49,9 +49,9 @@ struct Load {
 }
 impl Load {
     fn new(r: Renderer, t: Test) -> Self {
-        let presets: Vec<_> = (0..PRESETS.len()).filter(|&i| t.speeds.get(i).copied().flatten().is_some()).collect();
-        let names = presets.iter().map(|&i| format!("+ {}, denoised", PRESETS[i].name)).collect();
-        Self { r, trial: Trial::new(names, Limits::seconds(settings::get(Id::SafeSeconds) as f64)), presets, running: None, before: None, began: Instant::now(), head: t.report, at: Order::Alone }
+        let parts: Vec<_> = (0..PARTS).filter(|&i| t.speeds.get(i).copied().flatten().is_some()).collect();
+        let names = parts.iter().map(|&i| format!("+ {}", part(i).0)).collect();
+        Self { r, trial: Trial::new(names, Limits::seconds(settings::get(Id::SafeSeconds) as f64)), parts, running: None, before: None, began: Instant::now(), head: t.report, at: Order::Alone }
     }
     fn report(&self) -> String {
         format!("{}\nBeside the game, whose picture isn't changed. With a frame limit or V-Sync a cost only shows once it is past the limit.\n{}", self.head, self.trial.report())
@@ -67,10 +67,10 @@ impl Load {
             self.r.wait(); // what was dropped is freed now, not at some later frame
         }
         if let Order::Run(i) = order {
-            let (r, preset) = (&self.r, self.presets[i]);
+            let (r, which) = (&self.r, self.parts[i]);
             let (_, world, target, set, scene) = self.running.get_or_insert_with(|| {
-                let scene = yard();
-                (i, r.world(&scene), r.target(size.0, size.1, true), of_preset(preset), scene)
+                let (_, set, scene) = part(which);
+                (i, r.world(&scene), r.target(size.0, size.1, true), set, scene)
             });
             scene.eye.x += if target.frame % 200 < 100 { 0.02 } else { -0.02 };
             let work = r.frame(world, scene, set, target, true);
@@ -132,7 +132,7 @@ fn renderer(_: Obj, _: Obj, _: &Path) -> Result<(Renderer, String), String> {
 /// Called while the game presents, when its queue is free to use. `size`: of the traced light. Returns lines for the log.
 pub fn frame(device: Obj, queue: Obj, size: (u32, u32), usage: &Usage, about: impl FnOnce() -> String, dir: &Path) -> Vec<String> {
     let state = with(|c| std::mem::take(&mut c.state));
-    let guard = Guard::new(dir);
+    let guard = Guard::new(dir, TEST);
     let mut lines = vec![];
     let mut end = |said: String| {
         guard.end();
@@ -204,6 +204,6 @@ pub fn device_gone(dir: &Path) {
     let state = with(|c| std::mem::take(&mut c.state));
     if !matches!(state, State::Idle | State::Asked(_)) {
         own(|| drop(state));
-        Guard::new(dir).end();
+        Guard::new(dir, TEST).end();
     }
 }

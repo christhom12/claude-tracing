@@ -35,7 +35,7 @@ fn denoiser(lab: &Lab, (w, h): (u32, u32), dir: &std::path::Path) {
     let set = claude_tracing::settings::TraceSettings { rays: 1, ..preset("Balanced") };
     let mut s = yard();
     let (world, mut still, mut moving, mut truth) = (lab.world(&s), lab.target(w, h, true), lab.target(w, h, true), lab.target(w, h, false));
-    (0..32).for_each(|_| lab.frame(&world, &s, &set, &mut still, true));
+    (0..32).for_each(|_| drop(lab.frame(&world, &s, &set, &mut still, true)));
     let end = s.eye;
     for i in (0..24).rev() {
         s.eye = end - glam::vec3(0.05, 0., -0.02) * i as f32;

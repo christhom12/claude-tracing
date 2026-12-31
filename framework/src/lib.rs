@@ -22,6 +22,7 @@ pub mod reshade;
 pub mod settings;
 pub mod shader_info;
 pub mod shine;
+pub mod trial;
 pub mod vulkan;
 pub mod world;
 
@@ -386,10 +387,14 @@ extern "C" fn on_present(queue: Obj, _swapchain: Obj, _: *const c_void, _: *cons
         return;
     }
     if let Some(h) = HOST.get() {
-        let screen = lock(&FRAMES).screen;
+        let (screen, used) = {
+            let f = lock(&FRAMES);
+            (f.screen, f.usage)
+        };
         let scale = settings::get(Id::RenderScale);
         let size = if screen.0 == 0 { (960, 540) } else { ((screen.0 as f32 * scale) as u32, (screen.1 as f32 * scale) as u32) };
-        card::frame(device, queue, size, &h.dir).iter().for_each(|l| log(l));
+        let about = || format!("Game: {}, {:?}, back buffer {} x {}{}\n", h.profile.name, device.api(), screen.0, screen.1, if h.renodx.load(Relaxed) { ", with RenoDX" } else { "" });
+        card::frame(device, queue, size, &used, about, &h.dir).iter().for_each(|l| log(l));
     }
     let frame = FRAME.fetch_add(1, Relaxed) + 1;
     let mut f = lock(&FRAMES);
@@ -538,9 +543,16 @@ extern "C" fn draw_window(_runtime: Obj) {
     let (progress, said) = card::status();
     let label = progress.map_or("Test the graphics card".into(), |p| format!("Testing: {:.0} %", p * 100.0));
     if ui.button(&label) {
-        card::ask_test();
+        card::ask_test(false);
     }
     ui.tooltip("Ray tracing on the game's own device with a made-up scene: are the answers right, and how fast is each preset at your resolution? The picture doesn't change. The game stutters for some seconds.");
+    if progress.is_none() {
+        ui.same_line();
+        if ui.button("Whole safe test") {
+            card::ask_test(true);
+        }
+        ui.tooltip("The same, then every preset for some seconds beside the game, one after the other: what it costs in frame time and video memory. One that slows the game to a third or pushes memory out of the card is ended at once. The picture doesn't change. Takes about a minute.");
+    }
     if !said.is_empty() {
         ui.text(&said);
     }

@@ -96,7 +96,7 @@ fn edges_and_patterns_stay_sharp() {
         s = s.with(Mesh::default().quad(at, Vec3::Z * 0.25, Vec3::X * 0.25), matt(Vec3::splat(c)));
     }
     let (truth, world, mut t) = (truth(&s, 16), LAB.world(&s), LAB.target(SIZE.0, SIZE.1, true));
-    (0..16).for_each(|_| LAB.frame(&world, &s, &set(), &mut t, true));
+    (0..16).for_each(|_| drop(LAB.frame(&world, &s, &set(), &mut t, true)));
     let clean = LAB.read(&t);
     mean(&clean);
     let worst = clean.iter().zip(&truth).map(|(a, b)| (*a - *b).abs().max_element()).fold(0., f32::max);

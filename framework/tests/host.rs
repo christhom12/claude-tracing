@@ -123,6 +123,7 @@ fn a_whole_session() {
     let dir = std::env::temp_dir().join(format!("claudetracing-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     INI.with_borrow_mut(|i| i.insert("LogInterval".into(), "1".into()));
+    INI.with_borrow_mut(|i| i.insert("SafeSeconds".into(), "1".into()));
     let exports = Exports { register_addon: register, unregister_addon: unregister, register_event: on_event, register_overlay: overlay, get_config, set_config, imgui_table: imgui };
     assert!(start(std::ptr::null_mut(), exports, dir.clone(), "RDR2.exe"));
 
@@ -262,6 +263,23 @@ fn a_whole_session() {
         println!("{result}");
         assert!(result.contains("ray tracing works on this device") && result.contains("80 x 45") && !result.contains("WRONG"));
         assert_eq!(result.matches(" ms a frame").count(), settings::PRESETS.len());
+
+        // The whole safe test: the game alone, every preset beside it, the game alone.
+        PRESS.with_borrow_mut(|p| *p = "Whole safe test".into());
+        WINDOW.get().unwrap()(runtime);
+        PRESS.with_borrow_mut(String::clear);
+        let began = std::time::Instant::now();
+        frame();
+        while dir.join("claudetracing_running.txt").exists() {
+            frame();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert!(began.elapsed().as_secs() < 40, "it must come to an end");
+        }
+        let result = std::fs::read_to_string(dir.join("claudetracing_safetest.txt")).expect("a report");
+        println!("{result}");
+        assert!(result.contains("Game: Red Dead Redemption 2, Vulkan, back buffer 160 x 90"));
+        assert_eq!(result.lines().filter(|l| l.starts_with("+ ") && (l.contains(" ok") || l.contains("too slow"))).count(), settings::PRESETS.len());
+        assert!(result.contains("the game alone, afterwards") && result.contains("The video memory was given back."));
     }
     assert!(!dir.join("claudetracing_running.txt").exists());
 

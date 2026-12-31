@@ -22,6 +22,8 @@ pub struct Test {
     running: Option<(World, Target, TraceSettings, f32)>,
     pub report: String,
     pub passed: bool,
+    /// Milliseconds a frame for each preset; none for those too slow to run.
+    pub speeds: Vec<Option<f32>>,
 }
 
 /// Scenes with an answer known on paper.
@@ -47,7 +49,7 @@ impl Test {
     /// `size`: of the traced light, so half the screen for a render scale of 50 %.
     pub fn new(size: (u32, u32), card: &str) -> Self {
         let report = format!("Claude Tracing {} graphics test\nCard: {card}\nTraced light: {} x {}, one made-up scene with each preset\n", env!("CARGO_PKG_VERSION"), size.0, size.1);
-        Self { step: Step::Right(0), size, running: None, report, passed: true }
+        Self { step: Step::Right(0), size, running: None, report, passed: true, speeds: vec![] }
     }
     fn say(&mut self, line: String) {
         self.report += &line;
@@ -105,6 +107,7 @@ impl Test {
         let guess = time(&mut small).min(time(&mut small)) * 16.0;
         if guess > LONGEST_MS {
             self.say(format!("{:<13} about {guess:.0} ms a frame, too slow to run whole", PRESETS[p].name));
+            self.speeds.push(None);
             return Step::Speed(p + 1, 0);
         }
         self.running = Some((world, r.target(self.size.0, self.size.1, true), set, 0.0));
@@ -128,10 +131,11 @@ impl Test {
         let whole = r.read(target).iter().all(|c| c.is_finite() && c.min_element() >= 0.0);
         self.running = None;
         self.passed &= whole;
+        self.speeds.push(whole.then_some(ms));
         self.say(format!("{:<13} {ms:7.2} ms a frame with the built-in denoiser, {} MB{}", PRESETS[p].name, Target::bytes(self.size, true) >> 20, if whole { "" } else { ", BROKEN PIXELS" }));
         Step::Speed(p + 1, 0)
     }
 }
-fn of_preset(i: usize) -> TraceSettings {
+pub fn of_preset(i: usize) -> TraceSettings {
     settings::trace_settings(|id| settings::preset_value(&PRESETS[i], id))
 }

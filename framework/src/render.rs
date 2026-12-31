@@ -301,7 +301,7 @@ impl Renderer {
 
     /// Traces one frame. With `denoise` it is cleaned up with the frames before, otherwise added to them.
     /// The lamps and the camera are the scene's of now; its things are those of `world`.
-    pub fn frame(&self, world: &World, scene: &Scene, set: &TraceSettings, t: &mut Target, denoise: bool) {
+    pub fn frame(&self, world: &World, scene: &Scene, set: &TraceSettings, t: &mut Target, denoise: bool) -> Option<wgpu::SubmissionIndex> {
         let forward = (scene.look_at - scene.eye).normalize();
         let right = forward.cross(if forward.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y }).normalize();
         let camera = Camera { eye: scene.eye, right: right * scene.tan * t.width as f32 / t.height as f32, up: right.cross(forward) * scene.tan, forward, ..Zeroable::zeroed() };
@@ -338,8 +338,12 @@ impl Renderer {
             }
             t.denoised = Some(STEPS.len() % 2);
         }
-        self.queue.submit([encoder.finish()]);
         (t.before, t.frame) = (Some(camera), t.frame + 1);
+        self.queue.submit([encoder.finish()])
+    }
+    /// Until the card has finished that work; anything done is also cleaned up.
+    pub fn wait_for(&self, work: wgpu::SubmissionIndex) {
+        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(work), timeout: Some(std::time::Duration::from_secs(5)) });
     }
     pub fn wait(&self) {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());

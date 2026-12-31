@@ -3,9 +3,16 @@
 pub mod budget;
 pub mod camera;
 pub mod capture;
+mod card;
+#[cfg(windows)]
+pub mod d3d12;
 pub mod denoiser;
 pub mod device;
+pub mod gputest;
+pub mod guard;
 pub mod hardware;
+#[cfg(windows)]
+pub mod hook;
 mod imgui;
 pub mod memory;
 pub mod moment;
@@ -93,13 +100,18 @@ extern "C" fn on_init_device(device: Obj) {
     log(&format!("[gpu] The game runs on {:?}, card {vendor:04x}:{id:04x}.", device.api()));
 }
 extern "C" fn on_destroy_device(device: Obj) {
+    if is_ours(device)
+        && let Some(h) = HOST.get()
+    {
+        card::device_gone(&h.dir);
+    }
     if DEVICE.compare_exchange(device.0 as usize, 0, Relaxed, Relaxed).is_ok() {
         *game_mut() = Game::default();
         PIPELINES.write().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 extern "C" fn on_init_resource(device: Obj, desc: *const ResourceDesc, _: *const c_void, _: u32, resource: u64) {
-    if is_ours(device) && !desc.is_null() {
+    if is_ours(device) && !desc.is_null() && !card::ours() {
         // SAFETY: ReShade passes a valid description.
         let d = unsafe { *desc };
         let mut g = game_mut();
@@ -147,7 +159,7 @@ extern "C" fn on_unmap(device: Obj, resource: u64) {
     }
 }
 extern "C" fn on_init_pipeline(device: Obj, _layout: u64, count: u32, subobjects: *const PipelineSubobject, pipeline: u64) {
-    if !is_ours(device) || subobjects.is_null() {
+    if !is_ours(device) || subobjects.is_null() || card::ours() {
         return;
     }
     let mut s = Shaders::default();
@@ -196,7 +208,7 @@ fn list<'a>(cl: Obj) -> Option<&'a mut List> {
     unsafe { (cl.get_private() as *mut List).as_mut() }
 }
 extern "C" fn on_init_list(cl: Obj) {
-    if is_ours(cl.device()) && cl.get_private() == 0 {
+    if is_ours(cl.device()) && cl.get_private() == 0 && !card::ours() {
         cl.set_private(Box::into_raw(Box::<List>::default()) as u64);
     }
 }
@@ -356,6 +368,12 @@ extern "C" fn on_present(queue: Obj, _swapchain: Obj, _: *const c_void, _: *cons
     if !is_ours(device) {
         return;
     }
+    if let Some(h) = HOST.get() {
+        let screen = lock(&FRAMES).screen;
+        let scale = settings::get(Id::RenderScale);
+        let size = if screen.0 == 0 { (960, 540) } else { ((screen.0 as f32 * scale) as u32, (screen.1 as f32 * scale) as u32) };
+        card::frame(device, queue, size, &h.dir).iter().for_each(|l| log(l));
+    }
     let frame = FRAME.fetch_add(1, Relaxed) + 1;
     let mut f = lock(&FRAMES);
     f.step = match std::mem::take(&mut f.step) {
@@ -499,6 +517,15 @@ extern "C" fn draw_window(_runtime: Obj) {
     if ui.button("Reset all settings") {
         settings::reset();
     }
+    let (progress, said) = card::status();
+    let label = progress.map_or("Test the graphics card".into(), |p| format!("Testing: {:.0} %", p * 100.0));
+    if ui.button(&label) {
+        card::ask_test();
+    }
+    ui.tooltip("Ray tracing on the game's own device with a made-up scene: are the answers right, and how fast is each preset at your resolution? The picture doesn't change. The game stutters for some seconds.");
+    if !said.is_empty() {
+        ui.text(&said);
+    }
     ui.separator();
     ui.text_colored(warn, "The traced effects aren't connected to the game yet: their settings are shown, but do nothing.");
     let (mut section, mut open) = ("", false);
@@ -555,6 +582,14 @@ pub fn start(module: *mut c_void, exports: reshade::Exports, dir: PathBuf, exe: 
     let _ = HOST.set(Host { dir, log: Mutex::new(file), profile, renodx: AtomicBool::new(false), start: Instant::now() });
     log(&format!("Claude Tracing {}. Game: {exe}, profile: {}. Window: {}.", env!("CARGO_PKG_VERSION"), profile.name, if api.imgui.is_some() { "yes" } else { "no, this ReShade has another version of it" }));
 
+    if let Some(what) = guard::Guard::new(&HOST.get().unwrap().dir).left_over() {
+        log(&format!("[guard] The game ended during {what} last time. Ray tracing in the game's device is switched off; it can be switched on again in the window."));
+        settings::set(Id::RtDevice as usize, 0.0);
+    }
+    if settings::on(Id::RtDevice) {
+        switch_on_ray_tracing();
+    }
+
     macro_rules! on { ($($ev:ident $f:ident as fn($($t:ty),*) $(-> $r:ty)?;)*) => { $(api.on(event::$ev, $f as extern "C" fn($($t),*) $(-> $r)? as *const c_void);)* } }
     on! {
         INIT_DEVICE on_init_device as fn(Obj);
@@ -588,6 +623,8 @@ pub fn start(module: *mut c_void, exports: reshade::Exports, dir: PathBuf, exe: 
     true
 }
 pub fn stop() {
+    #[cfg(windows)]
+    hook::remove();
     if let Some(a) = reshade::api() {
         a.disconnect();
     }
@@ -599,6 +636,15 @@ pub fn name() -> &'static CStr {
     // SAFETY: a constant with a terminator.
     unsafe { CStr::from_ptr(NAME.0) }
 }
+
+#[cfg(windows)]
+fn switch_on_ray_tracing() {
+    if !hook::install() {
+        log("[rt] No Vulkan here to switch ray tracing on in. On Direct3D 12 that isn't needed.");
+    }
+}
+#[cfg(not(windows))]
+fn switch_on_ray_tracing() {}
 
 #[cfg(windows)]
 mod entry;

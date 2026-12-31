@@ -3,6 +3,7 @@
 use crate::settings::TraceSettings;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, vec3};
+use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 use wgpu::{BufferUsages as U, Device, Queue};
 
@@ -172,8 +173,13 @@ pub struct Target {
     before: Option<Camera>,
     denoised: Option<usize>,
 }
-/// Bytes per pixel of a `Target`: 16 for the light, twice 48 and 48 and 32 for the denoiser.
+/// Bytes per pixel: the light, then what the denoiser has two of each of.
 const PIXEL: [u64; 4] = [16, 48, 48, 32];
+impl Target {
+    pub fn bytes((width, height): (u32, u32), denoiser: bool) -> u64 {
+        (width * height) as u64 * (PIXEL[0] + if denoiser { 2 * (PIXEL[1] + PIXEL[2] + PIXEL[3]) } else { 0 })
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, PartialEq)]
@@ -208,10 +214,17 @@ pub struct Renderer {
     over_time: wgpu::ComputePipeline,
     blur: wgpu::ComputePipeline,
     shine: wgpu::Buffer,
+    faults: Arc<Mutex<Option<String>>>,
 }
 
 impl Renderer {
     pub fn new(device: Device, queue: Queue) -> Self {
+        // Left to itself, the library ends the program at the first error. Inside a game that mustn't happen.
+        let faults = Arc::new(Mutex::new(None));
+        let first = faults.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            first.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| e.to_string());
+        }));
         let make = |name, code: &str, entry| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name), source: wgpu::ShaderSource::Wgsl(code.into()) });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -220,7 +233,11 @@ impl Renderer {
         };
         let (trace, over_time, blur) = (make("trace", TRACE, "main"), make("over time", DENOISE, "over_time"), make("blur", DENOISE, "blur"));
         let shine = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("shine"), contents: bytemuck::cast_slice(&crate::shine::table()), usage: U::STORAGE });
-        Self { trace, over_time, blur, shine, device, queue }
+        Self { trace, over_time, blur, shine, faults, device, queue }
+    }
+    /// The first error the card's driver or the library reported.
+    pub fn fault(&self) -> Option<String> {
+        self.faults.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     fn buffer(&self, data: &[u8], usage: U) -> wgpu::Buffer {
         self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: data, usage })
@@ -270,10 +287,6 @@ impl Renderer {
         let two = |bytes: u64| [(); 2].map(|_| make(if denoiser { n * bytes } else { 0 }));
         Target { width, height, light: make(n * PIXEL[0]), surface: two(PIXEL[1]), history: two(PIXEL[2]), filter: two(PIXEL[3]), frame: 0, before: None, denoised: None }
     }
-    pub fn target_bytes(width: u32, height: u32, denoiser: bool) -> u64 {
-        (width * height) as u64 * (PIXEL[0] + if denoiser { 2 * (PIXEL[1] + PIXEL[2] + PIXEL[3]) } else { 0 })
-    }
-
     /// `numbers`: the bindings the pass uses. It may only be given those.
     fn group(&self, pipeline: &wgpu::ComputePipeline, numbers: &[u32], resources: &[wgpu::BindingResource]) -> wgpu::BindGroup {
         let entries: Vec<_> = numbers.iter().map(|&n| wgpu::BindGroupEntry { binding: n, resource: resources[n as usize].clone() }).collect();

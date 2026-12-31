@@ -1,7 +1,7 @@
 //! Where the renderer gets its device from: one of its own (tests, the PC check), or the game's.
 use crate::render::{FEATURES, Renderer};
 
-fn describe(dxc: Option<String>) -> wgpu::InstanceDescriptor {
+pub(crate) fn describe(dxc: Option<String>) -> wgpu::InstanceDescriptor {
     let mut d = wgpu::InstanceDescriptor::new_without_display_handle();
     if let Some(dxc_path) = dxc {
         d.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc { dxc_path };

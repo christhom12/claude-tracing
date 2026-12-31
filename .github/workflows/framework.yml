@@ -29,21 +29,44 @@ jobs:
           get microsoft.direct3d.dxc 1.10.2611.19
           get microsoft.direct3d.warp 1.0.23
           find . -path '*x64*' -name '*.dll'
-      - name: Path tracer on Direct3D 12
-        env:
-          LAB_API: dx12
+      - name: Software Vulkan (Mesa, from MSYS2)
+        run: |
+          pacman="/c/msys64/usr/bin/pacman"
+          "$pacman" -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-mesa mingw-w64-ucrt-x86_64-vulkan-loader > pacman.log 2>&1 || { tail -20 pacman.log; exit 1; }
+          ls /c/msys64/ucrt64/bin | grep -iE 'vulkan' ; ls /c/msys64/ucrt64/share/vulkan/icd.d
+      - name: Build the tests
         run: |
           cargo build --release -p lab --tests --bins
-          export LAB_DXC="$(cygpath -w "$(find "$PWD/sdk" -ipath '*x64*' -name dxcompiler.dll | head -1)")"
           warp="$(find sdk -ipath '*x64*' -name d3d10warp.dll | head -1)"
           # Windows takes the copy next to the program before its own older one.
-          find target/release -name 'physics-*.exe' -o -name 'lab.exe' | while read -r exe; do cp "$warp" "$(dirname "$exe")/"; done
-          cargo test --release -p lab -- --nocapture --test-threads=2
-          target/release/lab.exe out
+          find target/release \( -name 'physics-*.exe' -o -name 'denoiser-*.exe' -o -name 'windows-*.exe' -o -name 'lab.exe' -o -name 'claudetracing-check.exe' \) | while read -r exe; do cp "$warp" "$(dirname "$exe")/"; done
+          echo "LAB_DXC=$(cygpath -w "$(find "$PWD/sdk" -ipath '*x64*' -name dxcompiler.dll | head -1)")" >> "$GITHUB_ENV"
+          echo "LAB_API=dx12" >> "$GITHUB_ENV"
+      - name: Path tracer and denoiser on Direct3D 12
+        run: cargo test --release -p lab --test physics --test denoiser -- --nocapture --test-threads=2
+      - name: In the part of the game, Direct3D 12
+        run: cargo test --release -p lab --test windows on_the_games -- --nocapture
+      - name: In the part of the game, Vulkan through the hook
+        env:
+          LAB_VULKAN: 1
+        run: |
+          export PATH="$PATH:/c/msys64/ucrt64/bin"
+          export VK_DRIVER_FILES="$(cygpath -w "$(ls /c/msys64/ucrt64/share/vulkan/icd.d/lvp* | head -1)")"
+          cargo test --release -p lab --test windows through_the_hook -- --nocapture
+      - name: The check program, as on a PC
+        run: |
+          export PATH="$PATH:/c/msys64/ucrt64/bin"
+          export VK_DRIVER_FILES="$(cygpath -w "$(ls /c/msys64/ucrt64/share/vulkan/icd.d/lvp* | head -1)")"
+          target/release/claudetracing-check.exe 320 180
+      - name: Pack
+        if: always()
+        run: |
+          mkdir -p pack && cp target/release/claude_tracing.dll pack/claudetracing.addon64
+          cp target/release/claudetracing-check.exe pack/ || true
+          cp "$(find sdk -ipath '*x64*' -name dxcompiler.dll | head -1)" pack/
+          cp "$(find sdk/microsoft.direct3d.dxc -maxdepth 1 -iname 'LICENSE-LLVM*' | head -1)" pack/dxcompiler-LICENSE.txt || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: framework-windows
-          path: |
-            framework/target/release/claude_tracing.dll
-            framework/out/
+          path: framework/pack/

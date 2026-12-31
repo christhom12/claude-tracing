@@ -342,6 +342,7 @@ dependencies = [
  "glam",
  "image",
  "naga",
+ "windows",
 ]
 
 [[package]]

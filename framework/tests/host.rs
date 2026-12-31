@@ -12,6 +12,8 @@ thread_local! {
     static INI: RefCell<HashMap<String, String>> = RefCell::default();
     static WINDOW: std::cell::Cell<Option<extern "C" fn(Obj)>> = const { std::cell::Cell::new(None) };
     static SHOWN: RefCell<Vec<String>> = RefCell::default();
+    static SIZE: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((5120, 2160)) };
+    static PRESS: RefCell<String> = RefCell::default();
     static KEY: RefCell<u32> = const { RefCell::new(0) };
 }
 fn s(p: *const c_char) -> String {
@@ -41,7 +43,7 @@ extern "system" fn property(_: Obj, what: u32, to: *mut u32) -> bool {
     true
 }
 extern "system" fn size(_: Obj, w: *mut u32, h: *mut u32) {
-    unsafe { (*w, *h) = (5120, 2160) }
+    unsafe { (*w, *h) = SIZE.get() }
 }
 extern "system" fn key(_: Obj, k: u32) -> bool {
     KEY.with_borrow(|x| *x == k)
@@ -83,6 +85,9 @@ extern "C" fn set_config(_: *mut c_void, _: *mut c_void, _: *const c_char, k: *c
 extern "C" fn text(t: *const c_char, _: *const c_char) {
     SHOWN.with_borrow_mut(|x| x.push(s(t)));
 }
+extern "C" fn button(label: *const c_char, _: *const f32) -> bool {
+    PRESS.with_borrow(|p| !p.is_empty() && s(label) == *p)
+}
 extern "C" fn no() -> bool {
     false
 }
@@ -100,6 +105,7 @@ extern "C" fn imgui(version: u32) -> *const *const c_void {
     assert_eq!(version, 19250);
     let mut t = vec![no as extern "C" fn() -> bool as *const c_void; 421];
     t[103] = text as extern "C" fn(_, _) as _;
+    t[111] = button as extern "C" fn(_, _) -> _ as _;
     t[149] = slide_int as extern "C" fn(_, _, _, _, _, _) -> _ as _;
     t[188] = yes as extern "C" fn() -> bool as _;
     t.leak().as_ptr()
@@ -224,6 +230,26 @@ fn a_whole_session() {
     });
     assert_eq!(INI.with_borrow(|i| i["Bounces"].clone()), "16");
     assert_eq!(settings::get(settings::Id::Bounces), 16.0);
+
+    // The graphics test, by its button: right answers, a report, and nothing of it counted as the game's.
+    SIZE.set((160, 90));
+    frame();
+    PRESS.with_borrow_mut(|p| *p = "Test the graphics card".into());
+    WINDOW.get().unwrap()(runtime);
+    PRESS.with_borrow_mut(String::clear);
+    let test = dir.join("claudetracing_gputest.txt");
+    for _ in 0..200 {
+        frame();
+        assert!(test.exists() || dir.join("claudetracing_running.txt").exists(), "a crash now must be noticed at the next start");
+        if test.exists() {
+            break;
+        }
+    }
+    let result = std::fs::read_to_string(&test).expect("a report");
+    println!("{result}");
+    assert!(result.contains("ray tracing works on this device") && result.contains("80 x 45") && !result.contains("WRONG"));
+    assert_eq!(result.matches(" ms a frame").count(), settings::PRESETS.len());
+    assert!(!dir.join("claudetracing_running.txt").exists());
 
     // Ends without leaving anything behind.
     std::thread::sleep(std::time::Duration::from_millis(1100));

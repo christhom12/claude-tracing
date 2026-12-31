@@ -24,9 +24,8 @@ wgpu = { version = "31", default-features = false, features = ["std", "vulkan", 
 wgpu = { version = "31", default-features = false, features = ["dx12"] }
 windows = { version = "0.62", features = [
   "Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus",
-  "Win32_System_Threading", "Win32_System_Diagnostics_Debug",
+  "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_Graphics_Direct3D12",
 ] }
 
 [profile.release]
-panic = "abort"
 strip = "debuginfo"

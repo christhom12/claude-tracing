@@ -149,6 +149,10 @@ macro_rules! vcall {
 const OUR_DATA: [u8; 16] = *b"ClaudeTracing\x01\x00\x00";
 
 impl Obj {
+    /// The API's own object: VkDevice, ID3D12Device and so on.
+    pub fn native(self) -> u64 {
+        vcall!(self, 0, fn() -> u64)
+    }
     pub fn get_private(self) -> u64 {
         let mut v = 0u64;
         vcall!(self, 1, fn(*const u8, *mut u64) -> (), OUR_DATA.as_ptr(), &mut v);

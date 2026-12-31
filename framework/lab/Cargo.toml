@@ -5,6 +5,14 @@ edition = "2024"
 publish = false
 description = "Runs the path tracer without a game, on any Vulkan card with ray queries or on Mesa's software driver"
 
+[[bin]]
+name = "claudetracing-check"
+path = "src/check.rs"
+
+[[bin]]
+name = "lab"
+path = "src/main.rs"
+
 [dependencies]
 ash = "0.38"
 bytemuck = { version = "1", features = ["derive"] }
@@ -12,3 +20,6 @@ claude-tracing = { path = ".." }
 glam = { version = "0.30", features = ["bytemuck"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 naga = { version = "31", features = ["wgsl-in", "hlsl-out", "spv-out"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi"] }

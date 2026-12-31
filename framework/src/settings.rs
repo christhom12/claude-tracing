@@ -44,6 +44,9 @@ use Kind::*;
 pub const DENOISERS: &[&str] = &["Automatic", "RELAX", "REBLUR", "DLSS Ray Reconstruction", "FSR Ray Regeneration", "Off"];
 
 options! {
+    "Graphics test" true {
+        RtDevice Check, "Ray tracing in the game's device (from the next start)", 0, 0, 1, "", "Only for Vulkan: asks for ray tracing while the game makes its device. If the driver refuses, the game gets exactly what it asked for. Direct3D 12 doesn't need this.";
+    }
     "Ray tracing" false {
         RayTracing Check, "Ray tracing", 0, 0, 1, "", "Everything below, on or off at once, to compare with the game's own picture.";
         RaysPerPixel Int, "Rays per pixel", 1, 1, 16, "%d", "Paths started at each pixel. Cost rises in step with it.";
@@ -207,6 +210,7 @@ mod tests {
     }
     #[test]
     fn nothing_changes_the_picture_until_switched_on() {
+        assert_eq!(OPTIONS[Id::RtDevice as usize].default, 0.0);
         assert_eq!(OPTIONS[Id::RayTracing as usize].default, 0.0);
     }
     #[test]

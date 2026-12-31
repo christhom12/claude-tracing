@@ -1,3 +1,6 @@
 target/
 out/
 sdk/
+pack/
+pacman.log
+claudetracing_check.txt

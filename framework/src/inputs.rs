@@ -104,7 +104,8 @@ pub enum Read {
     /// Of a texture or another view: the resource.
     Resource(u64),
     /// Its first bytes as they were at the draw; empty when the processor can't see them.
-    Constants { buffer: u64, offset: u64, size: u64, bytes: Vec<u8> },
+    /// `own`: the bound set and the place in its row of offsets that the draw's own offset came from.
+    Constants { buffer: u64, offset: u64, size: u64, bytes: Vec<u8>, own: Option<(u32, u32)> },
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sample {
@@ -121,8 +122,16 @@ pub enum Matrix {
     /// position in the last.
     Object { at: [f32; 3], scale: f32, rows: u8 },
     /// Straight from the world to the screen.
-    Camera { eye: [f32; 3], forward: [f32; 3], vertical_fov: f32, columns: bool },
+    Camera { eye: [f32; 3], forward: [f32; 3], vertical_fov: f32, columns: bool, lens: Lens },
     Projection { vertical_fov: f32, columns: bool },
+}
+/// The rest of a camera: how `render::View` has it, except that which way is up in the picture isn't known from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lens {
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    /// depth = a + b / z
+    pub depth: [f32; 2],
 }
 type V3 = [f32; 3];
 fn dot(a: V3, b: V3) -> f32 {
@@ -156,8 +165,34 @@ fn camera_of(m: &[f32; 16], aspect: f32) -> Option<Matrix> {
     let t = [-m[12], -m[13], -m[15]];
     let (yw, wx, xy) = (cross(y, w), cross(w, x), cross(x, y));
     let det = dot(x, yw);
-    let eye = std::array::from_fn(|i| (t[0] * yw[i] + t[1] * wx[i] + t[2] * xy[i]) / det);
-    Some(Matrix::Camera { eye, forward: w, vertical_fov: 2.0 * (1.0 / ly).atan().to_degrees(), columns: false })
+    let eye: V3 = std::array::from_fn(|i| (t[0] * yw[i] + t[1] * wx[i] + t[2] * xy[i]) / det);
+    // Without the jitter's tilt, and as long as the picture is wide at a distance of 1.
+    let axis = |v: V3| {
+        let along = dot(v, w);
+        let v: V3 = std::array::from_fn(|i| v[i] - along * w[i]);
+        v.map(|x| x / dot(v, v))
+    };
+    let a = dot(z, w);
+    let lens = Lens { right: axis(x), up: axis(y), depth: [a, m[14] - a * m[15]] };
+    Some(Matrix::Camera { eye, forward: w, vertical_fov: 2.0 * (1.0 / ly).atan().to_degrees(), columns: false, lens })
+}
+/// An object's place, as three rows with the position at their ends, if that is what `v` holds.
+pub fn object(v: &[f32], rows: u8) -> Option<[[f32; 4]; 3]> {
+    let m: [[f32; 4]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| if rows == 4 { v[c * 4 + r] } else { v[r * 4 + c] }));
+    let ok = m.iter().flatten().all(|x| x.is_finite() && x.abs() < 1e7);
+    // Lengths belong to the columns here: that is how much each side of the object is stretched.
+    let col = |c: usize| [m[0][c], m[1][c], m[2][c]];
+    (ok && stretched([col(0), col(1), col(2)])).then_some(m)
+}
+/// At right angles, however long each is: objects can be stretched.
+fn stretched(r: [V3; 3]) -> bool {
+    let l = r.map(|v| dot(v, v).sqrt());
+    l.iter().all(|l| (0.001..1000.0).contains(l)) && (0..3).all(|i| dot(r[i], r[(i + 1) % 3]).abs() < 0.01 * l[i] * l[(i + 1) % 3])
+}
+/// The camera, if that is what `v` holds.
+pub fn camera(v: &[f32], columns: bool, aspect: f32) -> Option<Matrix> {
+    let m: [f32; 16] = v.get(..16)?.try_into().ok()?;
+    camera_of(&if columns { std::array::from_fn(|i| m[i % 4 * 4 + i / 4]) } else { m }, aspect)
 }
 /// Every matrix that can be told for certain, with its offset. `aspect`: of the screen.
 pub fn matrices(bytes: &[u8], aspect: f32) -> Vec<(usize, Matrix)> {
@@ -188,8 +223,8 @@ fn matrix(v: &[f32], aspect: f32) -> Option<(Matrix, usize)> {
         if let Some(c) = camera_of(&m, aspect) {
             return Some((c, 16));
         }
-        if let Some(Matrix::Camera { eye, forward, vertical_fov, .. }) = camera_of(&turned_over, aspect) {
-            return Some((Matrix::Camera { eye, forward, vertical_fov, columns: true }, 16));
+        if let Some(Matrix::Camera { eye, forward, vertical_fov, lens, .. }) = camera_of(&turned_over, aspect) {
+            return Some((Matrix::Camera { eye, forward, vertical_fov, columns: true, lens }, 16));
         }
         if ends == [0.0; 3] && m[15] == 1.0 {
             return turned([row(0), row(1), row(2)]).map(|scale| (Matrix::Object { at: [m[12], m[13], m[14]], scale, rows: 4 }, 16));
@@ -210,7 +245,7 @@ pub fn describe(s: &Sample, aspect: f32, resource: impl Fn(u64) -> String) -> St
         for (at, m) in matrices(bytes, aspect).into_iter().take(12) {
             let _ = match m {
                 Matrix::Object { at: p, scale, rows } => writeln!(out, "        +{at}: OBJECT at {:.3} {:.3} {:.3}, scale {scale:.3}, {rows} rows", p[0], p[1], p[2]),
-                Matrix::Camera { eye, forward, vertical_fov, columns } => writeln!(out, "        +{at}: CAMERA at {:.3} {:.3} {:.3}, looks along {:.3} {:.3} {:.3}, vertical view {vertical_fov:.1}, {}",
+                Matrix::Camera { eye, forward, vertical_fov, columns, .. } => writeln!(out, "        +{at}: CAMERA at {:.3} {:.3} {:.3}, looks along {:.3} {:.3} {:.3}, vertical view {vertical_fov:.1}, {}",
                     eye[0], eye[1], eye[2], forward[0], forward[1], forward[2], if columns { "column vectors" } else { "row vectors" }),
                 Matrix::Projection { vertical_fov, columns } => writeln!(out, "        +{at}: PROJECTION, vertical view {vertical_fov:.1}, {}", if columns { "column vectors" } else { "row vectors" }),
             };
@@ -223,7 +258,7 @@ pub fn describe(s: &Sample, aspect: f32, resource: impl Fn(u64) -> String) -> St
     for (at, r) in &s.reads {
         match r {
             Read::Resource(id) => drop(writeln!(out, "      {}: {}", place(*at), resource(*id))),
-            Read::Constants { buffer, offset, size, bytes } => {
+            Read::Constants { buffer, offset, size, bytes, .. } => {
                 let size = if *size == u64::MAX { "the rest".into() } else { format!("{size} bytes") };
                 let _ = writeln!(out, "      {}: buffer {buffer:x} +{offset}, {size}{}", place(*at), if bytes.is_empty() { ", only on the card" } else { "" });
                 list(bytes, &mut out);
@@ -274,8 +309,12 @@ mod tests {
         let Matrix::Object { at: a, rows: 3, .. } = found[1].1 else { panic!("{found:?}") };
         assert!(near(a, at));
         for (i, turned) in [(2, false), (3, true)] {
-            let Matrix::Camera { eye: e, forward, vertical_fov, columns } = found[i].1 else { panic!("{found:?}") };
+            let Matrix::Camera { eye: e, forward, vertical_fov, columns, lens } = found[i].1 else { panic!("{found:?}") };
             assert!(near(e, eye) && near(forward, vec3(0.6, -0.2, 0.5).normalize()) && (vertical_fov - 50.0).abs() < 0.01 && columns == turned, "{found:?}");
+            // A point seen at the picture's upper right corner, 7 away.
+            let p = Vec3::from(e) + 7.0 * (Vec3::from(forward) + Vec3::from(lens.right) + Vec3::from(lens.up));
+            let c = whole * p.extend(1.0);
+            assert!((c.x / c.w - 1.0).abs() < 1e-3 && (c.y / c.w - 1.0).abs() < 1e-3 && (c.z / c.w - (lens.depth[0] + lens.depth[1] / 7.0)).abs() < 1e-4, "{c}");
         }
         assert!(matches!(found[4].1, Matrix::Projection { .. }));
     }

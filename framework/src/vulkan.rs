@@ -273,15 +273,16 @@ pub unsafe fn attach(loader: &Loader, w: &Widened, device: vk::Device) -> Result
     let library = library(loader, w.version)?;
     let exposed = library.expose_adapter(w.physical).ok_or("the card is gone")?;
     let limits = exposed.capabilities.limits.clone();
+    let asked = crate::device::features(exposed.features);
     let name = format!("{} (Vulkan, driver {})", exposed.info.name, exposed.info.driver_info);
     unsafe {
         let raw = ash::Device::load(ash::Instance::load(loader.entry.static_fn(), loader.instance).fp_v1_0(), device);
         let open = exposed.adapter
-            .device_from_raw(raw, Some(Box::new(|| ())), &w.extensions, FEATURES, &limits, &wgpu::MemoryHints::MemoryUsage, w.family, 0)
+            .device_from_raw(raw, Some(Box::new(|| ())), &w.extensions, asked, &limits, &wgpu::MemoryHints::MemoryUsage, w.family, 0)
             .map_err(|e| e.to_string())?;
         let instance = wgpu::Instance::from_hal::<wgpu::hal::api::Vulkan>(library);
         let adapter = instance.create_adapter_from_hal(exposed);
-        let (device, queue) = adapter.create_device_from_hal(open, &request(limits)).map_err(|e| e.to_string())?;
+        let (device, queue) = adapter.create_device_from_hal(open, &request(asked, limits)).map_err(|e| e.to_string())?;
         Ok((Renderer::new(device, queue), name))
     }
 }

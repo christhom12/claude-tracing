@@ -2,113 +2,12 @@
 //! the many ways games do, and the renderer only gets the raw handles. The light must be the same as with the same scene
 //! handed over directly.
 use claude_tracing::capture::MeshKey;
-use claude_tracing::gather::{Format, From, Gather, Source};
+use claude_tracing::gather::{Format, Gather};
 use glam::{Mat4, Quat, Vec3, vec3};
-use half::f16;
-use lab::*;
+use lab::{*, game::{Game, Written, error, raw}};
 use std::sync::LazyLock;
-use wgpu::{BufferUsages as U, hal};
 
 static LAB: LazyLock<Lab> = LazyLock::new(Lab::new);
-
-fn raw(b: &wgpu::Buffer) -> u64 {
-    unsafe {
-        if let Some(b) = b.as_hal::<hal::api::Vulkan>() {
-            return ash::vk::Handle::as_raw(b.raw_handle());
-        }
-        #[cfg(windows)]
-        if let Some(b) = b.as_hal::<hal::api::Dx12>() {
-            return windows::core::Interface::as_raw(b.raw_resource()) as u64;
-        }
-    }
-    panic!("neither API")
-}
-
-/// The game's memory: everything in one buffer, meshes at odd places with junk between them.
-struct Game {
-    bytes: Vec<u8>,
-    sources: Vec<(MeshKey, Source)>,
-}
-struct Written {
-    position: Format,
-    normal: Format,
-    wide: bool,
-    /// The mesh's vertices start this many vertices after the offset the game gives, or before it.
-    ahead: i32,
-    /// Handed over as bytes, as from memory that only the processor writes.
-    seen: bool,
-}
-impl Game {
-    fn add(&mut self, m: &Mesh, w: &Written) {
-        let positions: Vec<Vec3> = m.positions().collect();
-        // Squeezed formats hold -1 to 1 (or 0 to 1): the game knows how far each mesh reaches.
-        let (lo, hi) = positions.iter().fold((Vec3::MAX, Vec3::MIN), |(l, h), p| (l.min(*p), h.max(*p)));
-        let (scale, offset) = match w.position {
-            Format::Snorm16 => (((hi - lo) * 0.5).max(Vec3::splat(0.5)), (lo + hi) * 0.5),
-            Format::Unorm16 => ((hi - lo).max(Vec3::splat(0.5)), lo),
-            _ => (Vec3::ONE, Vec3::ZERO),
-        };
-        let put = |out: &mut Vec<u8>, f: Format, v: Vec3| {
-            let four = v.extend(1.0).to_array();
-            match f {
-                Format::None => (),
-                Format::Float3 => v.to_array().iter().for_each(|x| out.extend(x.to_le_bytes())),
-                Format::Half4 => four.iter().for_each(|x| out.extend(f16::from_f32(*x).to_le_bytes())),
-                Format::Snorm16 => four.iter().for_each(|x| out.extend(((x * 32767.0).round() as i16).to_le_bytes())),
-                Format::Unorm16 => four.iter().for_each(|x| out.extend(((x * 65535.0).round() as u16).to_le_bytes())),
-                Format::Snorm8 => four.iter().for_each(|x| out.extend(((x * 127.0).round() as i8).to_le_bytes())),
-                Format::Unorm8 => four.iter().for_each(|x| out.push(((x * 0.5 + 0.5) * 255.0).round() as u8)),
-                Format::Unorm10 => out.extend((0..3).fold(0u32, |a, i| a | ((four[i] * 0.5 + 0.5) * 1023.0).round() as u32 * (1 << (10 * i))).to_le_bytes()),
-            }
-        };
-        self.bytes.extend((0..52).map(|i| (i * 37) as u8));
-        let start = self.bytes.len();
-        let (mut stride, mut normal_at) = (0, 0);
-        for (p, n) in positions.iter().zip(m.normals()) {
-            let from = self.bytes.len();
-            put(&mut self.bytes, w.position, (*p - offset) / scale);
-            normal_at = self.bytes.len() - from;
-            // As the game's shader takes it: turned by the object's stretch along with the position.
-            put(&mut self.bytes, w.normal, (n * scale).normalize());
-            self.bytes.extend([0xAB; 8]); // texture coordinates
-            stride = self.bytes.len() - from;
-        }
-        self.bytes.extend([0xFF; 6]);
-        let index_at = self.bytes.len();
-        for i in m.indices() {
-            let i = (*i as i32 + w.ahead) as u32;
-            if w.wide { self.bytes.extend(i.to_le_bytes()) } else { self.bytes.extend((i as u16).to_le_bytes()) }
-        }
-        // 32-bit indices lie at multiples of 4.
-        let index_at = if w.wide {
-            self.bytes.splice(index_at..index_at, [0, 0]);
-            index_at + 2
-        } else {
-            index_at
-        };
-        self.bytes.resize(self.bytes.len().next_multiple_of(4), 0);
-        let nothing = From::Card(0, 0);
-        let source = Source {
-            indices: nothing.clone(), index_offset: index_at as u64, index_count: m.indices().len() as u32, wide: w.wide,
-            vertices: if w.seen { From::Bytes([].into()) } else { nothing }, vertex_offset: start as i64 - w.ahead as i64 * stride as i64, stride: stride as u32,
-            position: (w.position, 0), normal: (w.normal, normal_at as u32), scale, offset,
-        };
-        let key = MeshKey { index_buffer: 1, index_offset: index_at as u64, first_index: 0, index_count: source.index_count, vertex_buffer: 1, vertex_offset: source.vertex_offset, stride: source.stride };
-        self.sources.push((key, source));
-    }
-    /// The buffer on the card, and the meshes as the add-on would hear of them.
-    fn load(mut self) -> (wgpu::Buffer, Vec<(MeshKey, Source)>) {
-        let b = LAB.device.create_buffer(&wgpu::BufferDescriptor { label: Some("the game's"), size: self.bytes.len() as u64, usage: U::COPY_DST | U::COPY_SRC | U::VERTEX | U::INDEX, mapped_at_creation: false });
-        LAB.queue.write_buffer(&b, 0, &self.bytes);
-        LAB.queue.submit([]);
-        for (_, s) in &mut self.sources {
-            for f in [&mut s.indices, &mut s.vertices] {
-                *f = if let From::Card(..) = f { From::Card(raw(&b), b.size()) } else { From::Bytes(self.bytes.clone().into()) };
-            }
-        }
-        (b, self.sources)
-    }
-}
 
 /// Frames until everything is there and compacted.
 fn settle(g: &mut Gather, things: &[(MeshKey, Mat4, Material)]) -> u32 {
@@ -131,11 +30,6 @@ fn picture(world: &World, s: &Scene) -> Vec<Vec3> {
     }
     LAB.read(&t)
 }
-/// How much two pictures differ, as a part of their light.
-fn difference(a: &[Vec3], b: &[Vec3]) -> f32 {
-    a.iter().zip(b).map(|(a, b)| (*a - *b).abs().element_sum()).sum::<f32>() / a.iter().map(|a| a.element_sum()).sum::<f32>()
-}
-
 fn scene() -> Scene {
     let mut s = Scene::dark(vec3(0., 3.5, 9.), vec3(0., 0.8, 0.));
     (s.to_sun, s.sun, s.sky, s.horizon) = (vec3(0.4, 0.8, 0.3), Vec3::splat(4.0), vec3(0.3, 0.5, 0.9), Vec3::splat(0.7));
@@ -168,9 +62,9 @@ fn written() -> [Written; 6] {
 #[test]
 fn the_games_meshes_give_the_same_light() {
     let s = scene();
-    let mut game = Game { bytes: vec![], sources: vec![] };
+    let mut game = Game::default();
     s.things.iter().zip(&written()).for_each(|((m, _, _), w)| game.add(m, w));
-    let (buffer, sources) = game.load();
+    let (buffer, sources) = game.load(&LAB);
     let mut g = Gather::new(&LAB);
     let things: Vec<_> = sources.iter().zip(&s.things).map(|((k, _), t)| (*k, t.2, t.1)).collect();
     sources.iter().for_each(|(k, s)| g.add(*k, s.clone()));
@@ -179,11 +73,11 @@ fn the_games_meshes_give_the_same_light() {
     let world = g.world().unwrap();
     assert_eq!(world.things(), 6);
     let (truth, here) = (picture(&LAB.world(&s), &s), picture(world, &s));
-    let d = difference(&truth, &here);
+    let d = error(&truth, &here);
     // A yardstick: how much it differs when one small ball is missing.
     let mut less = scene();
     less.things.pop();
-    let missing = difference(&truth, &picture(&LAB.world(&less), &less));
+    let missing = error(&truth, &picture(&LAB.world(&less), &less));
     let furthest = truth.iter().zip(&here).map(|(a, b)| (*a - *b).abs().max_element()).fold(0.0, f32::max);
     println!("ready after {frames} frames; light differs by {:.4} % (at most {furthest:.4} in one pixel, mean light {:.2}), without one ball {:.2} %", d * 100.0, truth.iter().map(|t| t.element_sum()).sum::<f32>() / truth.len() as f32 / 3.0, missing * 100.0);
     assert_eq!(LAB.fault(), None);
@@ -208,7 +102,7 @@ fn the_games_meshes_give_the_same_light() {
     unsafe { g.frame(&LAB, things.iter().copied()) };
     LAB.wait();
     assert_eq!(g.world().unwrap().things(), 5);
-    let d = difference(&picture(&LAB.world(&s), &s), &picture(g.world().unwrap(), &s));
+    let d = error(&picture(&LAB.world(&s), &s), &picture(g.world().unwrap(), &s));
     println!("after moving things: {:.2} %", d * 100.0);
     assert!(d < 0.001);
     assert_eq!(LAB.fault(), None);
@@ -222,9 +116,9 @@ fn coming_and_going_leaves_nothing_behind() {
     let mut held = std::collections::VecDeque::new();
     let how = written();
     for round in 0..40 {
-        let mut game = Game { bytes: vec![], sources: vec![] };
+        let mut game = Game::default();
         (0..3).for_each(|i| game.add(&ball, &how[1 + (round + i) % 5]));
-        let (buffer, mut sources) = game.load();
+        let (buffer, mut sources) = game.load(&LAB);
         // Each round has names of its own, except that every fifth takes those of the round before, which are still in use.
         sources.iter_mut().for_each(|(k, _)| k.index_buffer = if round % 5 == 4 { round as u64 - 1 } else { round as u64 });
         if round % 5 == 4 {
@@ -252,10 +146,10 @@ fn coming_and_going_leaves_nothing_behind() {
 #[test]
 fn broken_meshes_are_refused() {
     let mut g = Gather::new(&LAB);
-    let mut game = Game { bytes: vec![], sources: vec![] };
+    let mut game = Game::default();
     let ball = Mesh::default().ball(Vec3::ZERO, 1.0);
     written().iter().skip(1).take(4).for_each(|w| game.add(&ball, w));
-    let (_buffer, mut s) = game.load();
+    let (_buffer, mut s) = game.load(&LAB);
     s[0].1.index_count = 0;
     s[1].1.index_count = 1 << 21; // past the end
     s[2].1.vertex_offset += 1 << 20; // only seen when the indices are read

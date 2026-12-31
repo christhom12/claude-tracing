@@ -59,6 +59,21 @@ pub enum Gap {
     DecidedOnCard,
     NoTransform,
     UnknownVertices,
+    /// Many at once, each at a place that the shader looks up itself: grass, stones.
+    Instanced,
+    /// Bent by bones: people, horses, animals.
+    Posed,
+}
+impl Gap {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::DecidedOnCard => "decided on the card",
+            Self::NoTransform => "place not found",
+            Self::UnknownVertices => "vertices not understood",
+            Self::Instanced => "many at once",
+            Self::Posed => "moved by bones",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -154,6 +169,17 @@ impl World {
     /// The things that stand in the world and whose meshes are ready.
     pub fn things(&self) -> impl Iterator<Item = &Thing> {
         self.things.iter().filter(|t| self.meshes.get(&t.mesh).is_some_and(|m| m.built))
+    }
+    /// The game has destroyed a buffer: what was made from it is gone from the game, and its name can come back for
+    /// something else. Returns the meshes to free.
+    pub fn buffer_goes(&mut self, buffer: u64) -> Vec<MeshKey> {
+        let of = |k: &MeshKey| k.index_buffer == buffer || k.vertex_buffer == buffer;
+        let gone: Vec<_> = self.meshes.keys().filter(|k| of(k)).copied().collect();
+        if !gone.is_empty() {
+            self.meshes.retain(|k, _| !of(k));
+            self.things.retain(|t| !of(&t.mesh));
+        }
+        gone
     }
     pub fn bytes(&self) -> u64 {
         self.meshes.values().filter(|m| m.built).map(|m| m.bytes).sum()

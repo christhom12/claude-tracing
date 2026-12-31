@@ -1,6 +1,6 @@
 //! The renderer on the game's own Direct3D 12 device. Ray tracing needs nothing special there: a device can do what its
 //! card can do.
-use crate::device::{describe, request};
+use crate::device::{describe, features, request};
 use crate::render::{FEATURES, Renderer};
 use std::ffi::c_void;
 use wgpu::hal::api::Dx12;
@@ -26,9 +26,10 @@ pub unsafe fn attach(device: *mut c_void, queue: *mut c_void, dxc: Option<String
             return Err(format!("{name} has no ray queries, or dxcompiler.dll (1.8 or newer) isn't next to the add-on"));
         }
         let limits = adapter.limits();
-        let open = unsafe { hal.device_from_raw(device, queue, FEATURES, &limits, &wgpu::MemoryHints::MemoryUsage) }.map_err(|e| e.to_string())?;
+        let asked = features(adapter.features());
+        let open = unsafe { hal.device_from_raw(device, queue, asked, &limits, &wgpu::MemoryHints::MemoryUsage) }.map_err(|e| e.to_string())?;
         drop(hal);
-        let (device, queue) = unsafe { adapter.create_device_from_hal(open, &request(limits)) }.map_err(|e| e.to_string())?;
+        let (device, queue) = unsafe { adapter.create_device_from_hal(open, &request(asked, limits)) }.map_err(|e| e.to_string())?;
         return Ok((Renderer::new(device, queue), name));
     }
     Err("the game's card wasn't found among the Direct3D 12 cards".into())

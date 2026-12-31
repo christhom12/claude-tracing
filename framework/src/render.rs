@@ -70,6 +70,11 @@ impl Mesh {
             vec3(x - t.copysign(x), y - t.copysign(y), z).normalize()
         })
     }
+    /// Turned and shifted, not stretched.
+    pub fn moved(self, m: Mat4) -> Self {
+        let vertices = self.positions().zip(self.normals()).map(|(p, n)| Vertex { pos: m.transform_point3(p), normal: folded(m.transform_vector3(n)) }).collect();
+        Self { vertices, ..self }
+    }
     pub fn indices(&self) -> &[u32] {
         &self.indices
     }
@@ -509,6 +514,11 @@ impl Renderer {
     pub(crate) fn finished<'a>(&self, t: &'a Target) -> Option<([&'a wgpu::Buffer; 3], Camera)> {
         let c = Camera { pad0: t.width as f32, pad1: t.height as f32, ..t.before? };
         Some(([&t.light, &t.filter[t.denoised?], &t.surface[(t.frame as usize + 1) % 2]], c))
+    }
+    /// Leaves a game's textures in the states the renderer takes them in: see `import::texture`.
+    pub(crate) fn give_back(&self, encoder: &mut wgpu::CommandEncoder, picture: &wgpu::Texture, depth: &wgpu::Texture) {
+        let to = |texture, state| wgpu::TextureTransition { texture, selector: None, state };
+        encoder.transition_resources(std::iter::empty(), [to(picture, wgpu::TextureUses::COLOR_TARGET), to(depth, wgpu::TextureUses::RESOURCE)].into_iter());
     }
     /// The light at each pixel, denoised if the frame was.
     pub fn read(&self, t: &Target) -> Vec<Vec3> {

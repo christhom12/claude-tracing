@@ -18,9 +18,11 @@ pub mod inputs;
 #[cfg(windows)]
 pub mod hook;
 mod imgui;
+pub mod live;
 pub mod memory;
 pub mod moment;
 pub mod profile;
+pub mod recipe;
 pub mod render;
 pub mod reshade;
 pub mod settings;
@@ -367,8 +369,9 @@ fn sample(l: &List, compute: bool, device: Obj, g: &Game) -> inputs::Sample {
     use inputs::{Bound, KEPT, Read};
     let vulkan = device.api() == GraphicsApi::Vulkan;
     let mut reads = vec![];
-    let mut own: std::collections::VecDeque<u32> = Default::default();
-    let mut add = |at: [u32; 3], b: Bound, own: &mut std::collections::VecDeque<u32>| {
+    // The row of offsets that is being dealt out: whose, how many are gone, and the row.
+    let mut own: (u32, u32, &[u32]) = (0, 0, &[]);
+    let mut add = |at: [u32; 3], b: Bound, own: &mut (u32, u32, &[u32])| {
         if reads.len() >= 48 {
             return;
         }
@@ -378,7 +381,9 @@ fn sample(l: &List, compute: bool, device: Obj, g: &Game) -> inputs::Sample {
                 None => return,
             },
             Bound::Buffer(buffer, offset, size, moves) => {
-                let offset = offset + if moves { own.pop_front().unwrap_or(0) as u64 } else { 0 };
+                let from = own.2.get(own.1 as usize).filter(|_| moves).map(|o| (*o, (own.0, own.1)));
+                own.1 += from.is_some() as u32;
+                let offset = offset + from.map_or(0, |f| f.0 as u64);
                 let mut bytes = vec![];
                 if let Some(&(base, mapped)) = g.mapped.get(&buffer) {
                     let n = (mapped as u64).saturating_sub(offset).min(size).min(KEPT as u64) as usize;
@@ -387,13 +392,13 @@ fn sample(l: &List, compute: bool, device: Obj, g: &Game) -> inputs::Sample {
                         bytes.clear();
                     }
                 }
-                Read::Constants { buffer, offset, size, bytes }
+                Read::Constants { buffer, offset, size, bytes, own: from.map(|f| f.1) }
             }
         }));
     };
     for (set, (table, offsets)) in l.tables[compute as usize].iter().enumerate().filter(|(_, t)| t.0 != 0) {
         if !offsets.is_empty() {
-            own = offsets.iter().copied().collect();
+            own = (set as u32, 0, offsets);
         }
         let all = if vulkan {
             TABLES.all_vulkan(*table)
@@ -403,7 +408,7 @@ fn sample(l: &List, compute: bool, device: Obj, g: &Game) -> inputs::Sample {
         };
         all.into_iter().for_each(|(binding, array, b)| add([set as u32, binding, array], b, &mut own));
     }
-    l.pushed[compute as usize].iter().for_each(|(at, b)| add(*at, *b, &mut Default::default()));
+    l.pushed[compute as usize].iter().for_each(|(at, b)| add(*at, *b, &mut (0, 0, &[])));
     inputs::Sample { reads, push: l.push.clone() }
 }
 extern "C" fn on_barrier(cl: Obj, count: u32, resources: *const u64, old: *const u32, new: *const u32) {

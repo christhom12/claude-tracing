@@ -8,10 +8,14 @@ pub(crate) fn describe(dxc: Option<String>) -> wgpu::InstanceDescriptor {
     }
     d
 }
-pub(crate) fn request(limits: wgpu::Limits) -> wgpu::DeviceDescriptor<'static> {
+/// What is asked for on this card: what is needed, and what is useful where it exists.
+pub(crate) fn features(there: wgpu::Features) -> wgpu::Features {
+    FEATURES | (there & wgpu::Features::DEPTH32FLOAT_STENCIL8)
+}
+pub(crate) fn request(features: wgpu::Features, limits: wgpu::Limits) -> wgpu::DeviceDescriptor<'static> {
     wgpu::DeviceDescriptor {
         label: Some("Claude Tracing"),
-        required_features: FEATURES,
+        required_features: features,
         required_limits: limits,
         // SAFETY: the renderer keeps to wgpu's rules for ray queries: structures are built before they are used, and complete.
         experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
@@ -29,6 +33,6 @@ pub fn own(dx12: bool, software: bool, dxc: Option<String>) -> Result<(Renderer,
     if !adapter.features().contains(FEATURES) {
         return Err(format!("{name} has no ray queries"));
     }
-    let (device, queue) = pollster::block_on(adapter.request_device(&request(adapter.limits()))).map_err(|e| e.to_string())?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&request(features(adapter.features()), adapter.limits()))).map_err(|e| e.to_string())?;
     Ok((Renderer::new(device, queue), name))
 }

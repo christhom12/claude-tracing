@@ -1,4 +1,5 @@
 //! Tests and pictures of the renderer (src/render.rs) without a game.
+pub mod game;
 pub use claude_tracing::render::*;
 use claude_tracing::settings::{self, TraceSettings};
 

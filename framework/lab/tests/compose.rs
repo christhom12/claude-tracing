@@ -2,15 +2,13 @@
 //! the same everywhere. With the traced light on top the picture must become what a full path tracer gives, whatever the
 //! colours of things are, and stay exactly as it was where the traced world has nothing to say.
 use claude_tracing::compose::{Composer, How, Show, Transfer};
-use claude_tracing::settings::{FLAG_ADDED, FLAG_AMBIENT, TraceSettings};
+use claude_tracing::settings::{FLAG_ADDED, TraceSettings};
 use glam::{Vec3, vec3};
-use half::f16;
-use lab::*;
+use lab::{*, game::*};
 use std::sync::LazyLock;
 use wgpu::{TextureFormat as F, TextureUsages as T};
 
 static LAB: LazyLock<Lab> = LazyLock::new(Lab::new);
-const SIZE: (u32, u32) = (240, 160);
 
 /// Walls around a yard, with colours from dark to light: occlusion in the corners, coloured light from the wall.
 fn scene() -> Scene {
@@ -22,41 +20,10 @@ fn scene() -> Scene {
         .with(Mesh::default().block(vec3(0.5, 0.6, 0.0), vec3(0.6, 0.6, 0.6)), matt(vec3(0.1, 0.25, 0.1)))
         .with(Mesh::default().ball(vec3(-1.6, 0.7, 0.6), 0.7), matt(vec3(0.6, 0.6, 0.6)))
 }
-fn average(s: &Scene, set: &TraceSettings, frames: u32) -> Vec<Vec3> {
-    LAB.render(s, set, SIZE, frames)
-}
-/// As a game has it: no bounces, and the sky's light as if nothing stood in its way.
-fn games_own(s: &Scene, frames: u32) -> Vec<Vec3> {
-    average(s, &TraceSettings { rays: 4, bounces: 0, flags: preset("Balanced").flags | FLAG_AMBIENT, ao_distance: 1e-3, firefly: 0.0, refl_roughness: 0.0, ..preset("Balanced") }, frames)
-}
-const NEAR: f32 = 0.1;
-/// The game's depth: reversed, without an end.
-fn depth(s: &Scene) -> Vec<f32> {
-    let v = s.seen(SIZE.0 as f32 / SIZE.1 as f32);
-    let mut t = LAB.target(SIZE.0, SIZE.1, true);
-    LAB.frame(&LAB.world(s), s, &preset("Light"), &mut t, true);
-    LAB.read_distance(&t).iter().enumerate().map(|(i, d)| {
-        let p = [(i as u32 % SIZE.0) as f32, (i as u32 / SIZE.0) as f32];
-        let ray = v.forward + v.right * ((p[0] + 0.5) / SIZE.0 as f32 * 2.0 - 1.0) - v.up * ((p[1] + 0.5) / SIZE.1 as f32 * 2.0 - 1.0);
-        if *d > 0.0 { NEAR * ray.length() / d } else { 0.0 }
-    }).collect()
-}
-fn texture(format: F, bytes: &[u8], usage: T) -> wgpu::Texture {
-    let size = wgpu::Extent3d { width: SIZE.0, height: SIZE.1, depth_or_array_layers: 1 };
-    let t = LAB.device.create_texture(&wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: usage | T::COPY_DST | T::COPY_SRC, view_formats: &[], texture_binding_view_dimension: None });
-    LAB.queue.write_texture(t.as_image_copy(), bytes, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes.len() as u32 / SIZE.1), rows_per_image: None }, size);
-    t
-}
-fn halves(p: &[Vec3]) -> Vec<u8> {
-    p.iter().flat_map(|c| c.extend(1.0).to_array()).flat_map(|v| f16::from_f32(v).to_le_bytes()).collect()
-}
-fn from_halves(b: &[u8]) -> Vec<Vec3> {
-    b.chunks_exact(8).map(|p| Vec3::from_array([0, 2, 4].map(|i| f16::from_le_bytes([p[i], p[i + 1]]).to_f32()))).collect()
-}
 /// The game's `picture` with the light of `world` on top, and how much of it matched. `scale`: of the traced light.
 fn composed(world: &Scene, seen: &Scene, picture: &[Vec3], how: impl Fn(&mut How), scale: u32, frames: u32) -> (Vec<Vec3>, f32) {
-    let color = texture(F::Rgba16Float, &halves(picture), T::RENDER_ATTACHMENT);
-    let far = texture(F::R32Float, bytemuck::cast_slice(&depth(seen)), T::TEXTURE_BINDING);
+    let color = texture(&LAB, F::Rgba16Float, &halves(picture), T::RENDER_ATTACHMENT);
+    let far = texture(&LAB, F::R32Float, bytemuck::cast_slice(&depth(&LAB, seen)), T::TEXTURE_BINDING);
     let set = TraceSettings { rays: 2, bounces: 4, flags: preset("Path tracing").flags | FLAG_ADDED, refl_roughness: 0.0, ..preset("Path tracing") };
     let (w, mut t) = (LAB.world(world), LAB.target(SIZE.0 / scale, SIZE.1 / scale, true));
     for _ in 0..frames {
@@ -79,21 +46,11 @@ fn composed(world: &Scene, seen: &Scene, picture: &[Vec3], how: impl Fn(&mut How
     assert_eq!(LAB.fault(), None);
     (from_halves(&out), c.matches.expect("a count"))
 }
-fn error(a: &[Vec3], b: &[Vec3]) -> f32 {
-    a.iter().zip(b).map(|(a, b)| (*a - *b).abs().element_sum()).sum::<f32>() / a.iter().map(|a| a.element_sum()).sum::<f32>()
-}
-fn save(name: &str, p: &[Vec3]) {
-    if let Ok(dir) = std::env::var("LAB_OUT") {
-        let b: Vec<u8> = p.iter().flat_map(|c| c.to_array()).map(|v| (v.max(0.0).powf(1.0 / 2.2) * 255.0).min(255.0) as u8).collect();
-        image::save_buffer(format!("{dir}/{name}.png"), &b, SIZE.0, SIZE.1, image::ColorType::Rgb8).unwrap();
-    }
-}
-
 #[test]
 fn the_games_picture_becomes_the_true_one() {
     let s = scene();
-    let own = games_own(&s, 24);
-    let truth = average(&s, &TraceSettings { rays: 8, bounces: 4, firefly: 0.0, refl_roughness: 0.0, ..preset("Path tracing") }, 48);
+    let own = games_own(&LAB, &s, 24);
+    let truth = average(&LAB, &s, &TraceSettings { rays: 8, bounces: 4, firefly: 0.0, refl_roughness: 0.0, ..preset("Path tracing") }, 48);
     let (whole, matched) = composed(&s, &s, &own, |_| (), 1, 24);
     let (half, matched_half) = composed(&s, &s, &own, |_| (), 2, 24);
     let (before, after, after_half) = (error(&truth, &own), error(&truth, &whole), error(&truth, &half));
@@ -109,7 +66,7 @@ fn the_games_picture_becomes_the_true_one() {
 fn what_is_right_already_stays() {
     let mut s = scene();
     s.things.truncate(1);
-    let own = games_own(&s, 24);
+    let own = games_own(&LAB, &s, 24);
     let (after, _) = composed(&s, &s, &own, |_| (), 2, 16);
     let d = error(&own, &after);
     println!("open ground changes by {:.2} %", d * 100.0);
@@ -121,10 +78,10 @@ fn what_is_right_already_stays() {
 fn what_rays_dont_know_is_left_alone() {
     let (s, mut less) = (scene(), scene());
     less.things.pop(); // the ball
-    let own = games_own(&s, 4);
+    let own = games_own(&LAB, &s, 4);
     let (after, matched) = composed(&less, &s, &own, |_| (), 2, 6);
-    let far = depth(&s);
-    let (with, without) = (depth(&less), far);
+    let far = depth(&LAB, &s);
+    let (with, without) = (depth(&LAB, &less), far);
     let (mut ball, mut same) = (0, 0);
     for i in 0..own.len() {
         if (with[i] - without[i]).abs() > 0.1 * without[i] {
@@ -139,7 +96,7 @@ fn what_rays_dont_know_is_left_alone() {
 #[test]
 fn strength_and_views() {
     let s = scene();
-    let own = games_own(&s, 4);
+    let own = games_own(&LAB, &s, 4);
     let run = |how: &dyn Fn(&mut How)| composed(&s, &s, &own, how, 2, 6).0;
     let off = run(&|h| h.strength = 0.0);
     assert!(error(&own, &off) < 1e-3, "strength 0 changes nothing");

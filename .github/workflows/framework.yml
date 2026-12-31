@@ -1,0 +1,49 @@
+# The framework on real Windows: the add-on with Microsoft's compiler, and the path tracer on Direct3D 12 with
+# Microsoft's software card (WARP), which knows ray queries. No graphics card and no game needed.
+name: framework
+on:
+  push:
+    paths: ["framework/**", ".github/workflows/framework.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: framework-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: framework
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update && rustup default stable && rustc --version
+      - name: Add-on tests and build
+        run: cargo test --release && cargo build --release
+      - name: Shader compiler and software card
+        run: |
+          mkdir -p sdk && cd sdk
+          get() { curl -sSfL -o "$1.zip" "https://api.nuget.org/v3-flatcontainer/$1/$2/$1.$2.nupkg" && mkdir -p "$1" && 7z x -y -o"$1" "$1.zip" > /dev/null; }
+          get microsoft.direct3d.dxc 1.10.2611.19
+          get microsoft.direct3d.warp 1.0.23
+          find . -path '*x64*' -name '*.dll'
+      - name: Path tracer on Direct3D 12
+        env:
+          LAB_API: dx12
+        run: |
+          cargo build --release -p lab --tests --bins
+          export LAB_DXC="$(cygpath -w "$(find "$PWD/sdk" -ipath '*x64*' -name dxcompiler.dll | head -1)")"
+          warp="$(find sdk -ipath '*x64*' -name d3d10warp.dll | head -1)"
+          # Windows takes the copy next to the program before its own older one.
+          find target/release -name 'physics-*.exe' -o -name 'lab.exe' | while read -r exe; do cp "$warp" "$(dirname "$exe")/"; done
+          cargo test --release -p lab -- --nocapture --test-threads=2
+          target/release/lab.exe out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: framework-windows
+          path: |
+            framework/target/release/claude_tracing.dll
+            framework/out/

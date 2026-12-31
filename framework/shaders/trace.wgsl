@@ -6,7 +6,7 @@ enable wgpu_ray_query;
 struct Settings {
     rays: u32, bounces: u32, flags: u32, ray_distance: f32,
     ao_distance: f32, gi_strength: f32, refl_strength: f32, refl_roughness: f32,
-    firefly: f32, sun_cos: f32, pad: vec2f,
+    firefly: f32, sun_cos: f32, lamp_candidates: u32, pad: f32,
 }
 struct Frame {
     cfg: Settings,
@@ -156,14 +156,33 @@ fn direct(h: Hit, s: Surface, v: vec3f) -> vec3f {
         let c = reflect_light(s, h.normal, v, l) * f.sun;
         if (any(c > vec3f(0.0)) && ((f.cfg.flags & SUN_SHADOWS) == 0u || !blocked(p, l, f.cfg.ray_distance))) { sum += c; }
     }
-    if (f.lamps > 0u) {   // one lamp, for all of them
-        let lamp = lamps[min(u32(random() * f32(f.lamps)), f.lamps - 1u)];
-        let to = lamp.pos + lamp.radius * around(vec3f(0.0, 1.0, 0.0), -1.0) - p;
-        let dist = length(to);
-        let dir = to / dist;
-        if (dot(h.flat_normal, dir) > 0.0) {
-            let c = reflect_light(s, h.normal, v, dir) * lamp.power * f32(f.lamps) / max(dist * dist, 1e-4);
-            if (any(c > vec3f(0.0)) && ((f.cfg.flags & LAMP_SHADOWS) == 0u || !blocked(p, dir, dist * 0.999))) { sum += c; }
+    if (f.lamps > 0u) {
+        // Some lamps are weighed by the light they would give here, and one is taken in proportion (resampling, Talbot 2005).
+        // With few lamps that is all of them. The result is the same on average for any number, only the noise differs.
+        let all = f.lamps <= f.cfg.lamp_candidates;
+        let n = select(max(f.cfg.lamp_candidates, 1u), f.lamps, all);
+        var total = 0.0;
+        var best = vec3f(0.0);
+        var best_dir = vec3f(0.0);
+        var best_dist = 0.0;
+        for (var i = 0u; i < n; i++) {
+            let lamp = lamps[select(min(u32(random() * f32(f.lamps)), f.lamps - 1u), i, all)];
+            let to = lamp.pos + lamp.radius * around(vec3f(0.0, 1.0, 0.0), -1.0) - p;
+            let dist = length(to);
+            let dir = to / dist;
+            if (dot(h.flat_normal, dir) <= 0.0) { continue; }
+            let c = reflect_light(s, h.normal, v, dir) * lamp.power / max(dist * dist, 1e-4);
+            let weight = dot(c, vec3f(0.2126, 0.7152, 0.0722));
+            if (weight <= 0.0) { continue; }
+            total += weight;
+            if (random() * total < weight) {
+                best = c / weight;
+                best_dir = dir;
+                best_dist = dist;
+            }
+        }
+        if (total > 0.0 && ((f.cfg.flags & LAMP_SHADOWS) == 0u || !blocked(p, best_dir, best_dist * 0.999))) {
+            sum += best * total * f32(f.lamps) / f32(n);
         }
     }
     return sum;

@@ -13,3 +13,6 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 naga = { version = "31", features = ["wgsl-in", "hlsl-out", "spv-out"] }
 pollster = "0.4"
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"] }
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["dx12"] }

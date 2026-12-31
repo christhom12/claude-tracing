@@ -11,6 +11,7 @@ pub mod profile;
 pub mod reshade;
 pub mod settings;
 pub mod shine;
+pub mod world;
 
 use capture::{MeshKey, Pass, Resources, Shaders};
 use reshade::{GraphicsApi, Obj, PipelineSubobject, RenderPassTarget, ResourceDesc, ShaderDesc, event, stage, subobject, usage};

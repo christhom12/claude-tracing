@@ -89,6 +89,28 @@ fn a_lamp_fades_with_the_square_of_its_distance() {
 }
 
 #[test]
+fn a_town_of_lamps_adds_up_and_gets_calmer_with_more_candidates() {
+    // 100 lamps of different colours: the sum is known, whichever of them are looked at.
+    let mut s = over_floor(matt(Vec3::ONE));
+    let mut want = Vec3::ZERO;
+    for i in 0..100 {
+        let (x, z) = ((i % 10) as f32 * 3. - 12.5, (i / 10) as f32 * 3. - 14.5);
+        let (pos, power) = (vec3(x, 2. + (i % 3) as f32, z), vec3(1. + (i % 2) as f32, 1., 0.3 + (i % 5) as f32 * 0.2) * 3.);
+        s.lamps.push(Lamp { pos, radius: 0.05, power, pad: 0. });
+        want += power * pos.y / pos.length().powi(3) / PI;
+    }
+    let mut noise = vec![];
+    for (lamp_candidates, frames) in [(1, 512), (8, 64), (32, 64), (100, 16)] {
+        let set = TraceSettings { lamp_candidates, bounces: 0, ..paths() };
+        near(average(&s, &set, frames), want, 0.02);
+        let one = LAB.render(&s, &TraceSettings { rays: 1, ..set }, SIZE, 1);
+        noise.push(one.iter().map(|c| (c.y - want.y).powi(2)).sum::<f32>() / one.len() as f32);
+    }
+    println!("noise with 1, 8, 32 and all: {noise:?}");
+    assert!(noise[1] < noise[0] / 4. && noise[2] < noise[1] / 2., "{noise:?}");
+}
+
+#[test]
 fn a_closed_room_sums_its_bounces() {
     // Inside a glowing box every bounce adds albedo times the one before: glow / (1 - albedo).
     let room = Material { glow: Vec3::splat(0.5), ..matt(Vec3::splat(0.5)) };

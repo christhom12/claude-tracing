@@ -133,8 +133,15 @@ pub struct Lab {
 }
 impl Lab {
     pub fn new() -> Self {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::VULKAN, ..wgpu::InstanceDescriptor::new_without_display_handle() });
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("a Vulkan card, or Mesa's software driver (mesa-vulkan-drivers)");
+        // LAB_API=dx12: Direct3D 12 on Microsoft's software card, with the shader compiler at LAB_DXC.
+        let dx12 = std::env::var("LAB_API").is_ok_and(|v| v == "dx12");
+        let mut desc = wgpu::InstanceDescriptor { backends: if dx12 { wgpu::Backends::DX12 } else { wgpu::Backends::VULKAN }, ..wgpu::InstanceDescriptor::new_without_display_handle() };
+        if let Ok(dxc_path) = std::env::var("LAB_DXC") {
+            desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc { dxc_path };
+        }
+        let instance = wgpu::Instance::new(desc);
+        let options = wgpu::RequestAdapterOptions { force_fallback_adapter: dx12, ..Default::default() };
+        let adapter = pollster::block_on(instance.request_adapter(&options)).expect("a card, or a software one (mesa-vulkan-drivers on Linux)");
         assert!(adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY), "{} has no ray queries", adapter.get_info().name);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
@@ -148,7 +155,7 @@ impl Lab {
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("trace"), layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None,
         });
-        Self { device, queue, pipeline, shine: claude_tracing::shine::table(), card: adapter.get_info().name }
+        Self { device, queue, pipeline, shine: claude_tracing::shine::table(), card: format!("{} ({:?})", adapter.get_info().name, adapter.get_info().backend) }
     }
 
     /// The average light at each pixel after `frames` frames.

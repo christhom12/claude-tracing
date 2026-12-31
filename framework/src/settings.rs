@@ -56,6 +56,7 @@ options! {
         SunShadows Check, "Sun and moon shadows", 1, 0, 1, "", "One ray to a random point of the sun's disc: sharp where things touch, soft further away.";
         SunSize Float, "Size of the sun", 0.53, 0, 5, "%.2f degrees", "0.53 is the real one. Larger: softer shadows.";
         LampShadows Check, "Lamp shadows", 1, 0, 1, "", "Lanterns, fires and windows.";
+        LampCandidates Int, "Lamps looked at per ray", 8, 1, 32, "%d", "Of all lamps, fires and flashes this many are weighed, and a shadow ray goes to the one that matters most there. More: less noise in towns at night.";
     }
     "Bounce light" false {
         GiStrength Float, "Strength", 1, 0, 2, "%.2f", "1 is physically right. 0 keeps the game's own.";
@@ -160,7 +161,8 @@ pub struct TraceSettings {
     pub firefly: f32,
     /// Cosine of the sun's angular radius.
     pub sun_cos: f32,
-    pub pad: [f32; 2],
+    pub lamp_candidates: u32,
+    pub pad: f32,
 }
 pub const FLAG_SUN_SHADOWS: u32 = 1;
 pub const FLAG_LAMP_SHADOWS: u32 = 2;
@@ -180,7 +182,8 @@ pub fn trace_settings(v: impl Fn(Id) -> f32) -> TraceSettings {
         refl_roughness: v(Id::ReflRoughness),
         firefly: v(Id::Firefly),
         sun_cos: (v(Id::SunSize) * 0.5).to_radians().cos(),
-        pad: [0.0; 2],
+        lamp_candidates: v(Id::LampCandidates) as u32,
+        pad: 0.0,
     }
 }
 pub fn preset_value(p: &Preset, id: Id) -> f32 {

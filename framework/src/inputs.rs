@@ -194,6 +194,19 @@ pub fn camera(v: &[f32], columns: bool, aspect: f32) -> Option<Matrix> {
     let m: [f32; 16] = v.get(..16)?.try_into().ok()?;
     camera_of(&if columns { std::array::from_fn(|i| m[i % 4 * 4 + i / 4]) } else { m }, aspect)
 }
+/// The line along which a parallel camera looks, without telling which end is which: the sun's or the moon's, if a shadow
+/// map is drawn with it. None for a camera with perspective, and for an object's place.
+pub fn parallel(v: &[f32], columns: bool) -> Option<[f32; 3]> {
+    let m: [f32; 16] = v.get(..16)?.try_into().ok()?;
+    let m = if columns { m } else { std::array::from_fn(|i| m[i % 4 * 4 + i / 4]) };
+    let r: [V3; 3] = std::array::from_fn(|i| [m[i * 4], m[i * 4 + 1], m[i * 4 + 2]]);
+    let l = r.map(|v| dot(v, v).sqrt());
+    let ends = (0..3).all(|i| m[12 + i].abs() < 1e-6) && (m[15] - 1.0).abs() < 1e-4;
+    // A shadow map covers metres to kilometres with -1 to 1: its numbers are small, and its two sides alike.
+    let map = l[0] < 0.7 && l[1] < 0.7 && l[0].max(l[1]) < 8.0 * l[0].min(l[1]) && l[2] > 1e-7 && l[2] < 0.7 && l[0].min(l[1]) > 1e-5;
+    let square = (0..3).all(|i| dot(r[i], r[(i + 1) % 3]).abs() < 0.01 * l[i] * l[(i + 1) % 3]);
+    (m.iter().all(|x| x.is_finite()) && ends && map && square).then(|| r[2].map(|x| x / l[2]))
+}
 /// Every matrix that can be told for certain, with its offset. `aspect`: of the screen.
 pub fn matrices(bytes: &[u8], aspect: f32) -> Vec<(usize, Matrix)> {
     let v: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
@@ -290,6 +303,24 @@ mod tests {
         (Vec3::from(a) - b).length() < 0.02
     }
 
+    #[test]
+    fn the_sun_is_read_from_its_shadow_camera() {
+        let to_sun = vec3(0.5, 0.7, -0.3).normalize();
+        let view = Mat4::look_at_rh(vec3(900.0, 50.0, 20.0) + to_sun * 300.0, vec3(900.0, 50.0, 20.0), Vec3::Y);
+        for size in [8.0, 60.0, 2000.0] {
+            let whole = Mat4::orthographic_rh(-size, size, -size, size, 0.0, 800.0) * view;
+            for (m, columns) in [(whole.transpose(), true), (whole, false)] {
+                let line = parallel(&m.to_cols_array(), columns).unwrap();
+                assert!((Vec3::from(line).dot(to_sun).abs() - 1.0).abs() < 1e-4, "{line:?}");
+                assert_eq!(parallel(&m.to_cols_array(), !columns), None);
+            }
+        }
+        // The player's camera, a view alone, an object, and nothing.
+        let player = Mat4::perspective_infinite_reverse_rh(1.0, ASPECT, 0.1) * view;
+        for m in [player, view, Mat4::from_scale(Vec3::splat(2.0)), Mat4::ZERO, Mat4::NAN] {
+            assert_eq!(parallel(&m.transpose().to_cols_array(), true), None);
+        }
+    }
     #[test]
     fn matrices_are_told_apart_and_read() {
         let (at, eye) = (vec3(12.5, 3.0, -40.0), vec3(100.0, 25.0, -300.0));

@@ -48,7 +48,8 @@ Where the game already has a pass for an effect, its inputs are used again and i
 look, and saves the memory a second set of buffers would take.
 - [x] Occlusion, bounce light and sun shadows into the finished picture: the preview, tested with the small game.
 - [ ] The same inside the frame, before fog, HUD and tonemap, in place of the screen-space ones.
-- [ ] The sun's direction from the game's shadow camera, colours and roughness from its surfaces.
+- [x] The sun's or moon's direction from the game's shadow camera. Works if RDR2 keeps that camera where it keeps the player's.
+- [ ] Colours and roughness from the game's surfaces, the sun's brightness from its constants.
 - [ ] Sun, moon and lamp shadows.
 - [ ] **Lamps**: lanterns, street lamps, lit windows and head lamps of trains, from the game's own list of lights, each with
       its colour, reach and shadows. One or a few are picked per ray, by how much they matter there.
@@ -60,9 +61,9 @@ look, and saves the memory a second set of buffers would take.
       draws caustics of its own, so they aren't there twice.
 - [ ] Volumetrics: the game's own ray march, density and colour, with traced shadows and bounce light in it.
 
-- [ ] **Cutscenes, menus, map, journal** (`moment.rs`, tested without the game): tracing pauses when there is no world in the
-      picture and comes back by itself; what the denoiser remembers is dropped at each cut of the camera; the HUD is never
-      touched. From the captures: which signs tell RDR2's screens apart. A paused world behind a menu keeps its light.
+- [x] **Cutscenes, menus, map, journal** (`moment.rs`): tracing pauses when there is no world in the picture and comes back
+      by itself with the world it kept; what the denoiser remembers is dropped at each cut of the camera.
+- [ ] The HUD is never touched: needs the right place inside the frame. From the captures: which signs tell RDR2's screens apart. A paused world behind a menu keeps its light.
 
 ## 4. Picture
 - [ ] Denoisers: RELAX, REBLUR (NRD, any card), DLSS Ray Reconstruction (RTX), FSR Ray Regeneration (RX 9000, Direct3D 12).

@@ -82,7 +82,7 @@ fn the_add_on_in_a_game() {
     MOVE.set(false);
     SIZE_SHOWN.set(SIZE);
     let ini = |k: &str, v: &str| INI.with_borrow_mut(|i| i.insert(k.into(), v.into()));
-    [("RayTracing", "1"), ("LiveReady", "1"), ("SunHeight", "45"), ("SunAround", "30"), ("SunPart", "3"), ("Bounces", "4"), ("RaysPerPixel", "2"), ("Ambient", "0"), ("Firefly", "0")].iter().for_each(|(k, v)| drop(ini(k, v)));
+    [("RayTracing", "1"), ("LiveReady", "1"), ("SunHeight", "8"), ("SunAround", "200"), ("Least", "0"), ("SunPart", "3"), ("Bounces", "4"), ("RaysPerPixel", "2"), ("Ambient", "0"), ("Firefly", "0")].iter().for_each(|(k, v)| drop(ini(k, v)));
     claude_tracing::stand_in(Renderer::new(LAB.device.clone(), LAB.queue.clone()), "the small game's card".into());
     assert!(start(std::ptr::null_mut(), exports(), dir.clone(), "small.exe"));
 
@@ -137,6 +137,9 @@ fn the_add_on_in_a_game() {
     };
     set(1, 0, 6);
     set(2, 0, 8);
+    set(7, 2560, 6);
+    const SHADOW: u64 = 0x6000;
+    make(SHADOW, ResourceDesc::texture(3, 2048, 2048, 1, 39, usage::DEPTH_STENCIL | usage::SHADER_RESOURCE));
     (0..4).for_each(|i| set(3 + i, 1024 + 256 * i, 6));
 
     let mut step = 0;
@@ -154,19 +157,29 @@ fn the_add_on_in_a_game() {
             LAB.queue.submit([]);
         }
         send!(RESET_COMMAND_LIST, (Obj), list);
-        if !menu {
-            send!(BIND_RENDER_TARGETS, (Obj, u32, *const u64, u64), list, 1, &(p + 1), d + 1);
+        // The sun's shadow map first, then the picture; both cameras at the same spot of a table of their own.
+        let sun = Mat4::orthographic_rh(-12.0, 12.0, -12.0, 12.0, 0.0, 100.0) * Mat4::look_at_rh(s.to_sun * 50.0, Vec3::ZERO, Vec3::Y);
+        write(2560 + 64, sun.transpose());
+        for shadow in if menu { &[][..] } else { &[true, false] } {
+            if *shadow {
+                send!(BIND_RENDER_TARGETS, (Obj, u32, *const u64, u64), list, 0, null(), SHADOW + 1);
+            } else {
+                send!(BIND_RENDER_TARGETS, (Obj, u32, *const u64, u64), list, 1, &(p + 1), d + 1);
+            }
+            let camera_table = if *shadow { 7 } else { 1 };
             send!(BIND_PIPELINE, (Obj, u32, u64), list, 0x7FFF_FFFF, 10);
             for (i, ((_, m), t)) in sources.iter().zip(&s.things).enumerate() {
                 write(1024 + 256 * i, t.2.transpose());
                 let own = 1024 + 256 * i as u32;
-                let (tables, own): ([u64; 2], &[u32]) = if dx12() { ([1, 3 + i as u64], &[]) } else { ([1, 2], &[own]) };
+                let (tables, own): ([u64; 2], &[u32]) = if dx12() { ([camera_table, 3 + i as u64], &[]) } else { ([camera_table, 2], &[own]) };
                 send!(BIND_DESCRIPTOR_TABLES, (Obj, u32, u64, u32, u32, *const u64, u32, *const u32), list, stage::SHADER_GRAPHICS, 0, 0, 2, tables.as_ptr(), own.len() as u32, own.as_ptr());
                 assert!(matches!(m.indices, From::Card(..)));
                 send!(BIND_INDEX_BUFFER, (Obj, u64, u64, u32), list, raw(&meshes), m.index_offset, 2);
                 send!(BIND_VERTEX_BUFFERS, (Obj, u32, u32, *const u64, *const u64, *const u32), list, 0, 1, &raw(&meshes), &(m.vertex_offset as u64), &m.stride);
                 send!(DRAW_INDEXED, (Obj, u32, u32, u32, i32, u32) -> bool, list, m.index_count, 1, 0, 0, 0);
             }
+        }
+        if !menu {
             send!(BARRIER, (Obj, u32, *const u64, *const u32, *const u32), list, 1, &d, &usage::DEPTH_WRITE, &usage::DEPTH_READ);
         }
         send!(EXECUTE_COMMAND_LIST, (Obj, Obj), queue, list);
@@ -206,12 +219,20 @@ fn the_add_on_in_a_game() {
     let (before, now) = (error(&truth, &own), error(&truth, &after));
     println!("off by {:.1} % as the game has it, {:.1} % with the traced light\n{}", before * 100.0, now * 100.0, said());
     assert!(now < before * 0.35, "{before} {now}");
-    assert!(said().contains("4 draws; 4 things from 4 meshes, 0 on their way"));
+    assert!(said().contains("8 draws; 4 things from 4 meshes, 0 on their way") && said().contains("45 degrees high, from the game's shadows"), "{}", said());
 
     // A menu or a map: no camera, and the picture stays as it is.
     frame(true, Some(&own));
     let after = from_halves(&LAB.read_texture(&picture, 8));
     assert!(error(&own, &after) < 1e-3 && said().contains("a menu, a map or a film"), "{}", said());
+    // A satchel with one turning thing: a camera and depth, but no world.
+    settings::set(settings::Id::Least as usize, 100.0);
+    frame(false, Some(&own));
+    assert!(error(&own, &from_halves(&LAB.read_texture(&picture, 8))) < 1e-3 && said().contains("paused: a menu"), "{}", said());
+    // Play goes on: at once with the whole world, which was kept.
+    settings::set(settings::Id::Least as usize, 0.0);
+    (0..3).for_each(|_| drop(frame(false, Some(&own))));
+    assert!(error(&own, &from_halves(&LAB.read_texture(&picture, 8))) > 0.005 && said().contains("4 things"), "{}", said());
     // The key: off and on again.
     let key = |k: u32| KEY.set(k);
     key(0x77);

@@ -35,7 +35,8 @@ Story mode only: add-ons can get an account banned online.
 
 For the **traced light**: tick "Get ready for it", start the game again, then tick "Traced light in the finished picture".
 What it can't do yet:
-- The sun is set by hand, lamps and reflections are not in it, and every surface counts as the same grey for bounce light.
+- The sun's direction is read from the game's shadow camera (by hand if that isn't found), its brightness is set by hand.
+  Lamps and reflections are not in it, and every surface counts as the same grey for bounce light.
 - People and animals, instanced plants, and what the card decides to draw by itself are not in the world for rays. The
   window counts them. Leaves count as solid.
 - It works on the finished picture, so anything the game has drawn over the scene, such as fog and the HUD, is changed too.
@@ -63,7 +64,7 @@ What it can't do yet:
 | `src/gather.rs`, `src/import.rs` | The game's meshes and textures, taken over on the card. |
 | `src/world.rs`, `src/live.rs` | The collected world for rays, with what is out of view; from a frame's draws to its light. |
 | `src/compose.rs` | The light into the finished picture. |
-| `src/moment.rs` | Play, cutscene, or a flat screen such as the map. Not in use yet. |
+| `src/moment.rs` | Play, a cut in a cutscene, or a flat screen such as the map. |
 | `src/shine.rs` | A table for the path tracer: how much a shiny surface gives back. |
 | `src/reshade.rs`, `src/imgui.rs` | Bindings to ReShade's add-on API and its overlay. |
 | `shaders/trace.wgsl`, `shaders/denoise.wgsl` | The path tracer with water, and the denoiser; one source for both APIs. |

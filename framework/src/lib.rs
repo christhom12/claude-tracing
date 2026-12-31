@@ -92,6 +92,10 @@ static RECIPE: RwLock<Option<Result<recipe::Recipe, String>>> = RwLock::new(None
 struct Collected {
     seen: Vec<live::Seen>,
     gaps: HashMap<world::Gap, u32>,
+    /// By depth texture: triangles drawn with it onto a picture.
+    triangles: world::Map<u64, u64>,
+    /// By depth texture of a shadow map: how many draws, and the line its camera looks along, if that is a parallel one.
+    shadows: world::Map<u64, (u32, Option<[f32; 3]>)>,
     /// By depth texture: the camera of the list with the most draws, and how many those are.
     cameras: world::Map<u64, (u32, inputs::Matrix)>,
     /// The state that each depth texture was last put in.
@@ -294,7 +298,8 @@ struct List {
     /// Descriptors given without a table.
     pushed: [Vec<([u32; 3], inputs::Bound)>; 2],
     push: Vec<u8>,
-    sampled: HashMap<Shaders, u32>,
+    /// By shaders, and whether onto a picture.
+    sampled: HashMap<(Shaders, bool), u32>,
     collected: Collected,
 }
 static RECORDING: AtomicBool = AtomicBool::new(false);
@@ -325,8 +330,11 @@ extern "C" fn on_reset_list(cl: Obj) {
         old.push.clear();
         old.collected.seen.clear();
         old.collected.cameras.clear();
+        old.collected.triangles.clear();
+        old.collected.shadows.clear();
         (l.tables, l.pushed, l.push) = (old.tables, old.pushed, old.push);
         (l.collected.seen, l.collected.cameras) = (old.collected.seen, old.collected.cameras);
+        (l.collected.triangles, l.collected.shadows) = (old.collected.triangles, old.collected.shadows);
     }
 }
 unsafe fn slice<'a, T>(p: *const T, n: u32) -> &'a [T] {
@@ -513,7 +521,7 @@ extern "C" fn on_barrier(cl: Obj, count: u32, resources: *const u64, old: *const
 }
 
 /// Of this capture, so that it can't grow without end.
-static SAMPLES: AtomicU64 = AtomicU64::new(0);
+static SAMPLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn record(cl: Obj, compute: bool, fill: impl FnOnce(&List, &mut Pass)) {
     if !RECORDING.load(Relaxed) {
         return;
@@ -533,9 +541,11 @@ fn record(cl: Obj, compute: bool, fill: impl FnOnce(&List, &mut Pass)) {
     }
     fill(l, &mut p);
     // The first draws with each pair of shaders in this list. Shaders used in many lists are cut down in the report.
-    let n = l.sampled.entry(shaders).or_default();
+    // Shadow maps draw the same things with the same shaders, and first: they mustn't take the picture's share.
+    let onto = compute || !p.color.is_empty();
+    let n = l.sampled.entry((shaders, onto)).or_default();
     *n += 1;
-    if *n <= 3 && SAMPLES.fetch_add(1, Relaxed) < 3000 && settings::on(Id::CaptureReads) {
+    if *n <= 3 && FOLLOWING.load(Relaxed) && SAMPLES[onto as usize].fetch_add(1, Relaxed) < [1000, 2500][onto as usize] {
         p.samples.push(sample(l, compute, cl.device(), &game()));
     }
     match l.passes.last_mut() {
@@ -591,7 +601,18 @@ fn collect(cl: Obj, count: u32, instances: u32, first_index: u32, vertex_offset:
     let vulkan = device.api() == GraphicsApi::Vulkan;
     let colored = l.color.iter().any(|c| *c != 0);
 
-    if colored && let Some(&depth) = g.views.get(&l.depth) {
+    let depth = g.views.get(&l.depth).copied();
+    if let (false, Some(depth)) = (colored, depth) {
+        // Games keep every camera at the same spot: in a shadow map's pass the sun's is there.
+        if let Some(s) = l.collected.shadows.get_mut(&depth) {
+            s.0 += 1;
+        } else {
+            let line = read_spot::<16>(l, &recipe.camera, device, vulkan, &g).and_then(|m| inputs::parallel(&m, recipe.columns));
+            l.collected.shadows.insert(depth, (1, line));
+        }
+    }
+    if let (true, Some(depth)) = (colored, depth) {
+        *l.collected.triangles.entry(depth).or_default() += count as u64 / 3 * instances as u64;
         let known = l.collected.cameras.get_mut(&depth);
         if let Some(c) = known {
             c.0 += 1;
@@ -638,6 +659,11 @@ impl Collected {
         self.seen.extend_from_slice(&o.seen);
         o.gaps.iter().for_each(|(k, n)| *self.gaps.entry(*k).or_default() += n);
         self.states.extend(&o.states);
+        o.triangles.iter().for_each(|(k, n)| *self.triangles.entry(*k).or_default() += n);
+        for (k, s) in &o.shadows {
+            let mine = self.shadows.entry(*k).or_default();
+            *mine = (mine.0 + s.0, mine.1.or(s.1));
+        }
         for (k, c) in &o.cameras {
             let mine = self.cameras.entry(*k).or_insert(*c);
             if c.0 > mine.0 {
@@ -779,6 +805,7 @@ fn traced_light(queue: Obj, swapchain: Obj, h: &Host, used: &memory::Usage) -> O
     lock(&STATES).extend(&c.states);
     // The player's view is the one with the most draws.
     let Some((&depth, &(_, inputs::Matrix::Camera { eye, forward, lens, .. }))) = c.cameras.iter().max_by_key(|c| c.1.0) else {
+        card::live_flat();
         return Some(format!("No camera in this frame's {} draws: a menu, a map or a film.", c.seen.len()));
     };
     let picture = swapchain.back_buffer();
@@ -801,13 +828,22 @@ fn traced_light(queue: Obj, swapchain: Obj, h: &Host, used: &memory::Usage) -> O
         _ => compose::Transfer::Srgb,
     };
     let show = [compose::Show::On, compose::Show::Split, compose::Show::Light, compose::Show::Match][get(Id::Show) as usize % 4];
+    // The shadow map with the most in it is the sun's, or the moon's at night. It stays for frames without one.
+    static LINE: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+    let line = c.shadows.values().filter(|s| s.1.is_some()).max_by_key(|s| s.0).and_then(|s| s.1);
+    let line = { let mut l = lock(&LINE); *l = line.or(*l); *l };
+    let (to_sun, sun_text) = match line.filter(|_| settings::on(Id::SunFound)) {
+        Some(l) => { let v = live::sunward(l, up); (v, format!("Sun or moon: {:.0} degrees high, from the game's shadows.", v.y.asin().to_degrees())) }
+        None => (live::to_sun(get(Id::SunHeight), get(Id::SunAround)), "Sun: by hand.".to_string()),
+    };
     let wish = live::Wish {
-        set: settings::trace_settings(get), scale: get(Id::RenderScale), show, transfer, strength: get(Id::Strength), to_sun: live::to_sun(get(Id::SunHeight), get(Id::SunAround)), sun: get(Id::SunPart), distance: get(Id::WorldDistance),
+        set: settings::trace_settings(get), scale: get(Id::RenderScale), show, transfer, strength: get(Id::Strength), to_sun, least: get(Id::Least) as u64 * 1000, sun: get(Id::SunPart), distance: get(Id::WorldDistance),
     };
     let give_up = match budget::decide(used.vram, used.vram_budget, card::live_bytes() as f64 / 1048576.0, 0.0) {
         budget::Action::Shrink(mb) => (mb as u64) << 20,
         _ => 0,
     };
+    let triangles = c.triangles.get(&depth).copied().unwrap_or(0);
     let Some(cl) = queue.immediate() else { return stop_light("The traced light can't run: ReShade has no command list on this queue.".into()) };
     // ReShade puts both into states that the renderer knows, and back; its list also keeps the order with what is shown.
     let was = lock(&STATES).get(&depth).copied().unwrap_or(usage::DEPTH_WRITE);
@@ -818,13 +854,13 @@ fn traced_light(queue: Obj, swapchain: Obj, h: &Host, used: &memory::Usage) -> O
     // SAFETY: both textures are the game's, alive, in the states just made; this is the thread that presents.
     let result = unsafe {
         card::live_frame(p, d, &wish, |b| game().resources.contains_key(&b), |picture, depth| live::Now {
-            seen: c.seen, gaps: c.gaps.into_iter().collect(), eye: eye.into(), forward: forward.into(), lens, up, flip, picture, depth, give_up,
+            seen: c.seen, gaps: c.gaps.into_iter().collect(), eye: eye.into(), forward: forward.into(), lens, up, flip, picture, depth, give_up, triangles,
         })
     };
     cl.barrier(&both, &[usage::RENDER_TARGET, readable], &[usage::PRESENT, was]);
     queue.flush();
     match result {
-        Ok(_) => card::live_text(),
+        Ok(_) => card::live_text().map(|t| format!("{t}\n{sun_text}")),
         Err(e) => stop_light(format!("The traced light has ended: {e}.")),
     }
 }
@@ -872,7 +908,7 @@ extern "C" fn on_present(queue: Obj, swapchain: Obj, _: *const c_void, _: *const
         Step::Idle => Step::Idle,
         Step::Asked => {
             RECORDING.store(true, Relaxed);
-            SAMPLES.store(0, Relaxed);
+            SAMPLES.iter().for_each(|s| s.store(0, Relaxed));
             Step::Warming
         }
         Step::Warming => Step::Collecting(vec![]),

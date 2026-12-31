@@ -55,9 +55,11 @@ options! {
         Show List(SHOW), "Show", 0, 0, 3, "", "Light only: grey is no change. Agreement: green where the world for rays is what the game shows, red where something is missing in it; there the picture is left alone.";
         Strength Float, "Strength", 1, 0, 1, "%.2f", "0: the game's own picture.";
         CompareKey Key, "Key: on and off", 0x77, 0x70, 0x7B, "", "To compare.";
-        SunHeight Float, "Sun: height", 45, 0, 90, "%.0f degrees", "Set by hand for now: as high as the game's sun.";
+        SunFound Check, "Sun where the game's shadows come from", 1, 0, 1, "", "Read from the camera that the game draws its sun and moon shadows with. If the window says it wasn't found, the two settings below are used.";
+        SunHeight Float, "Sun: height", 45, 0, 90, "%.0f degrees", "By hand: as high as the game's sun.";
         SunAround Float, "Sun: direction", 0, 0, 360, "%.0f degrees", "Turn it until traced shadows in \"Light only\" fall as the game's do.";
         SunPart Float, "Sun compared with the sky", 3, 0, 20, "%.1f", "How many times brighter the sun lights the ground than the sky does. 0 when it is hidden.";
+        Least Float, "A world has at least", 20, 0, 500, "%.0f thousand triangles", "With less it is a menu, a map or a book, and the picture stays as it is.";
         WorldDistance Float, "World up to", 500, 50, 5000, "%.0f m", "Things further away are not kept for rays. Less saves video memory.";
     }
     "Ray tracing" true {

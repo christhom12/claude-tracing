@@ -76,7 +76,7 @@ impl Played {
         LAB.queue.submit([e.finish()]);
         let done = unsafe {
             let picture = import::texture(&LAB, raw_texture(&self.picture), SIZE, F::Rgba16Float).expect("the picture");
-            self.live.frame(&LAB, Now { seen, gaps: vec![], eye: eye.into(), forward: forward.into(), lens, up, flip, picture: &picture, depth: &far, give_up: 0 }, wish)
+            self.live.frame(&LAB, Now { seen, gaps: vec![], eye: eye.into(), forward: forward.into(), lens, up, flip, picture: &picture, depth: &far, give_up: 0, triangles: 1 }, wish)
         };
         LAB.wait();
         assert_eq!(LAB.fault(), None);
@@ -103,6 +103,7 @@ fn a_small_game_gets_true_light() {
     let picture = texture(&LAB, F::Rgba16Float, &vec![0; (SIZE.0 * SIZE.1 * 8) as usize], T::RENDER_ATTACHMENT);
     let mut g = Played { live: Live::new(&LAB), picture, step: 0 };
     let wish = Wish {
+        least: 1,
         set: TraceSettings { rays: 2, bounces: 4, ..preset("Path tracing") }, scale: 0.5, show: Show::On, transfer: Transfer::Light, strength: 1.0, to_sun: s.to_sun, sun: 3.0, distance: 2000.0,
     };
     // Nothing to show at once, but soon.

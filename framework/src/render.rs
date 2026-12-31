@@ -320,6 +320,10 @@ impl Target {
     pub fn bytes((width, height): (u32, u32), denoiser: bool) -> u64 {
         (width * height) as u64 * (PIXEL[0] + if denoiser { 2 * (PIXEL[1] + PIXEL[2] + PIXEL[3]) } else { 0 })
     }
+    /// Nothing of the frames before goes into the next one: after a cut of the camera.
+    pub fn forget(&mut self) {
+        self.before = None;
+    }
 }
 
 #[repr(C)]

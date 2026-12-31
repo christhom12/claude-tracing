@@ -198,6 +198,12 @@ pub fn live_runs() -> bool {
 pub fn live_text() -> Option<String> {
     live().as_ref().map(|l| format!("{}: {}", l.card, l.live.text()))
 }
+/// A frame without a camera.
+pub fn live_flat() {
+    if let Some(l) = live().as_mut() {
+        l.live.flat();
+    }
+}
 pub fn live_bytes() -> u64 {
     live().as_ref().map_or(0, |l| l.live.bytes())
 }

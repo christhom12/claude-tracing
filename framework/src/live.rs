@@ -1,5 +1,6 @@
 //! The traced light in a running game: from what it draws to the change in its picture. All parts meet here: world.rs
 //! decides what is there, gather.rs has it on the card, render.rs traces, compose.rs puts it into the picture.
+use crate::moment::{self, Facts, Moment, Order, Signs};
 use crate::capture::MeshKey;
 use crate::compose::{Composer, How, Show, Transfer};
 use crate::gather::{Format, From, Gather, Source};
@@ -59,6 +60,8 @@ pub struct Now<'a> {
     pub flip: bool,
     pub picture: &'a wgpu::Texture,
     pub depth: &'a wgpu::Texture,
+    /// Drawn onto a picture with depth: tells a world from a menu.
+    pub triangles: u64,
     /// Bytes to give up, from budget.rs.
     pub give_up: u64,
 }
@@ -74,6 +77,8 @@ pub struct Wish {
     pub to_sun: Vec3,
     pub sun: f32,
     pub distance: f32,
+    /// Fewer triangles than this are a menu or a map.
+    pub least: u64,
 }
 
 pub struct Live {
@@ -86,8 +91,16 @@ pub struct Live {
     names: HashMap<([[u32; 4]; 3], u32), MeshKey>,
     gaps: Vec<(Gap, u32)>,
     draws: usize,
+    moment: Moment,
+    /// The last picture was left as it is.
+    paused: bool,
 }
 
+/// The way to the sun in the renderer's world, from a line in the game's: the sun and the moon only light from above.
+pub fn sunward(line: [f32; 3], up: Up) -> Vec3 {
+    let v = turn(up).transform_vector3(Vec3::from(line));
+    if v.y < 0.0 { -v } else { v }
+}
 fn turn(up: Up) -> Mat4 {
     match up {
         Up::Y => Mat4::IDENTITY,
@@ -100,7 +113,7 @@ fn full(m: &Matrix) -> Mat4 {
 
 impl Live {
     pub fn new(r: &Renderer) -> Self {
-        Self { gather: Gather::new(r), world: World::default(), target: None, composer: Composer::new(r), sources: HashMap::new(), names: HashMap::new(), gaps: vec![], draws: 0 }
+        Self { gather: Gather::new(r), world: World::default(), target: None, composer: Composer::new(r), sources: HashMap::new(), names: HashMap::new(), gaps: vec![], draws: 0, moment: Moment::default(), paused: false }
     }
     /// The view as the renderer has it.
     pub fn view(n: &Now) -> View {
@@ -109,6 +122,11 @@ impl Live {
         View { eye: t.transform_point3(n.eye), forward: t.transform_vector3(n.forward), right: v(n.lens.right), up: v(n.lens.up) * if n.flip { -1.0 } else { 1.0 } }
     }
 
+    /// A frame without a camera: a map, a film, a loading screen. The world is kept for when play goes on.
+    pub fn flat(&mut self) {
+        self.paused = true;
+        self.moment.frame(&Facts::default(), &Signs::default());
+    }
     /// One frame. False if the picture wasn't changed: nothing to show yet.
     ///
     /// # Safety
@@ -116,6 +134,13 @@ impl Live {
     pub unsafe fn frame(&mut self, r: &Renderer, now: Now, wish: &Wish) -> bool {
         let view = Self::view(&now);
         (self.draws, self.gaps) = (now.seen.len(), now.gaps.clone());
+        let signs = Signs { triangles: wish.least, ..Default::default() };
+        let seen = moment::View { eye: view.eye.into(), forward: view.forward.normalize().into(), fov: 2.0 * view.up.length().atan().to_degrees() };
+        let order = self.moment.frame(&Facts { camera: Some(seen), scene_triangles: now.triangles }, &signs);
+        self.paused = order == Order::Pause;
+        if now.triangles < wish.least {
+            return false; // an object turning in a menu isn't the world
+        }
         self.collect(&now, wish);
 
         let turn = turn(now.up);
@@ -129,8 +154,14 @@ impl Live {
         if self.target.as_ref().is_none_or(|t| (t.width, t.height) != (w, h)) {
             self.target = Some(r.target(w, h, true));
         }
+        if self.paused {
+            return false;
+        }
         let Some(world) = self.gather.world().filter(|w| w.things() > 0) else { return false };
         let target = self.target.as_mut().unwrap();
+        if order == Order::Fresh {
+            target.forget();
+        }
         // The open sky is 1 all around and without colour, so that only what is really there gives any.
         let sky = Vec3::ONE;
         let scene = Scene { view: Some(view), to_sun: wish.to_sun, sun: Vec3::splat(wish.sun * std::f32::consts::PI), sky, horizon: sky, ..Scene::dark(view.eye, view.eye + view.forward) };
@@ -200,7 +231,9 @@ impl Live {
     pub fn text(&self) -> String {
         let (ready, coming, _) = self.gather.numbers();
         let mut s = format!("{} draws; {} things from {ready} meshes, {coming} on their way; {:.0} MB", self.draws, self.gather.world().map_or(0, |w| w.things()), self.bytes() as f64 / 1e6);
-        if let Some(m) = self.composer.matches {
+        if self.paused {
+            s += "; paused: a menu, a map or a film";
+        } else if let Some(m) = self.composer.matches {
             s += &format!("; the world for rays agrees with {:.0} % of the picture", m * 100.0);
         }
         let not: Vec<_> = self.gaps.iter().map(|(g, n)| format!("{} {n}", g.text())).chain(self.gather.refused.iter().map(|(why, n)| format!("{why} {n}"))).collect();

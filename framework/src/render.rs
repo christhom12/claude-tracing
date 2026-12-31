@@ -1,6 +1,6 @@
 //! The path tracer on a graphics card: scenes, acceleration structures, passes. It works on any `wgpu` device: one of its
 //! own (the lab, the PC check) or the game's (device.rs), so what is tested without a game is what runs in it.
-use crate::settings::TraceSettings;
+use crate::settings::{FLAG_CAUSTICS, FLAG_WATER, TraceSettings};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, vec3};
 use std::sync::{Arc, Mutex};
@@ -9,6 +9,10 @@ use wgpu::{BufferUsages as U, Device, Queue};
 
 pub const TRACE: &str = include_str!("../shaders/trace.wgsl");
 pub const DENOISE: &str = include_str!("../shaders/denoise.wgsl");
+/// Cells along each side of the caustics, as in trace.wgsl; and the two masks there.
+const CAUSTICS_GRID: u32 = 512;
+const SOLID: u8 = 1;
+const WET: u8 = 2;
 pub const FEATURES: wgpu::Features = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
 
 #[repr(C)]
@@ -21,6 +25,10 @@ pub struct Material {
 }
 pub fn matt(albedo: Vec3) -> Material {
     Material { albedo, roughness: 1.0, glow: Vec3::ZERO, metal: 0.0 }
+}
+/// Water: how much of each colour a metre of it takes away, and the colour it has where it is deep.
+pub fn water(takes: Vec3, deep: Vec3) -> Material {
+    Material { albedo: deep, roughness: 0.0, glow: takes, metal: -1.0 }
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -45,6 +53,24 @@ pub struct Mesh {
     indices: Vec<u32>,
 }
 impl Mesh {
+    /// Level ground or water made of `n` x `n` squares. `height` gives, for x and z, the height and its slope along both.
+    pub fn waves(mut self, c: Vec3, half: f32, n: u32, height: impl Fn(f32, f32) -> Vec3) -> Self {
+        let first = self.vertices.len() as u32;
+        for i in 0..=n {
+            for k in 0..=n {
+                let (x, z) = (c.x + half * (2.0 * k as f32 / n as f32 - 1.0), c.z + half * (2.0 * i as f32 / n as f32 - 1.0));
+                let h = height(x, z);
+                self.vertices.push(Vertex { pos: vec3(x, c.y + h.x, z), pad0: 0.0, normal: vec3(-h.y, 1.0, -h.z).normalize(), pad1: 0.0 });
+            }
+        }
+        for i in 0..n {
+            for k in 0..n {
+                let a = first + i * (n + 1) + k;
+                self.indices.extend([a, a + n + 1, a + 1, a + 1, a + n + 1, a + n + 2]);
+            }
+        }
+        self
+    }
     /// A rectangle: `a` and `b` are half its sides, it faces a x b.
     pub fn quad(mut self, center: Vec3, a: Vec3, b: Vec3) -> Self {
         let first = self.vertices.len() as u32;
@@ -117,9 +143,9 @@ struct Frame {
     /// 1: rays through the middle of each pixel, for the denoiser. 0: spread over it, which smooths edges.
     centred: u32,
     sun: Vec3,
-    pad1: f32,
+    water_level: f32,
     sky: Vec3,
-    pad2: f32,
+    water: u32,
     horizon: Vec3,
     pad3: f32,
 }
@@ -148,6 +174,28 @@ pub fn yard() -> Scene {
     s
 }
 
+/// A made-up pond at noon: a sandy bottom that gets deeper, stones above and under the water, a post, small waves.
+pub fn pond() -> Scene {
+    let sand = matt(vec3(0.55, 0.45, 0.32));
+    let waves = |x: f32, z: f32| {
+        let mut h = Vec3::ZERO;
+        for (dx, dz, k, a) in [(1.0, 0.2, 3.1, 0.018), (-0.5, 0.9, 4.3, 0.012), (0.3, -1.0, 7.0, 0.006), (0.8, 0.7, 9.5, 0.0035)] {
+            let (s, c) = ((x * dx + z * dz) * k).sin_cos();
+            h += vec3(a * s, a * c * k * dx, a * c * k * dz);
+        }
+        h
+    };
+    let mut s = Scene::dark(vec3(0., 2.4, 6.5), vec3(0., -0.6, 0.))
+        .with(Mesh::default().waves(vec3(0., -1.1, 0.), 14., 80, |_, z| vec3(z * 0.17, 0., 0.17)), sand)
+        .with(Mesh::default().waves(Vec3::ZERO, 14., 500, waves), water(vec3(0.45, 0.12, 0.08), vec3(0.02, 0.06, 0.06)));
+    for (x, z, r) in [(-1.7, 1.2, 0.75), (1.5, 0.2, 0.9), (0.2, 2.6, 0.35), (-0.4, -2.2, 0.5), (3.0, 2.4, 0.4)] {
+        s = s.with(Mesh::default().ball(vec3(x, -1.1 + z * 0.17 + r * 0.3, z), r), matt(vec3(0.42, 0.40, 0.37)));
+    }
+    s = s.with(Mesh::default().block(vec3(-2.9, 0.2, -1.2), vec3(0.09, 1.5, 0.09)), matt(vec3(0.40, 0.28, 0.18)));
+    (s.to_sun, s.sun, s.sky, s.horizon) = (vec3(0.35, 0.85, -0.3), vec3(8.5, 7.6, 6.2), vec3(0.22, 0.38, 0.75), vec3(0.75, 0.78, 0.80));
+    s
+}
+
 /// A scene on the card.
 pub struct World {
     tlas: wgpu::Tlas,
@@ -156,6 +204,8 @@ pub struct World {
     indices: wgpu::Buffer,
     objects: wgpu::Buffer,
     materials: wgpu::Buffer,
+    /// The height of the largest water.
+    water_level: Option<f32>,
 }
 
 /// The picture's buffers, with what the denoiser keeps from frame to frame.
@@ -214,6 +264,8 @@ pub struct Renderer {
     over_time: wgpu::ComputePipeline,
     blur: wgpu::ComputePipeline,
     shine: wgpu::Buffer,
+    caustics_pass: wgpu::ComputePipeline,
+    caustics: wgpu::Buffer,
     faults: Arc<Mutex<Option<String>>>,
 }
 
@@ -233,7 +285,9 @@ impl Renderer {
         };
         let (trace, over_time, blur) = (make("trace", TRACE, "main"), make("over time", DENOISE, "over_time"), make("blur", DENOISE, "blur"));
         let shine = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("shine"), contents: bytemuck::cast_slice(&crate::shine::table()), usage: U::STORAGE });
-        Self { trace, over_time, blur, shine, faults, device, queue }
+        let caustics_pass = make("caustics", TRACE, "caustics_main");
+        let caustics = device.create_buffer(&wgpu::BufferDescriptor { label: Some("caustics"), size: (CAUSTICS_GRID * CAUSTICS_GRID) as u64 * 4, usage: U::STORAGE | U::COPY_DST, mapped_at_creation: false });
+        Self { caustics_pass, caustics, trace, over_time, blur, shine, faults, device, queue }
     }
     /// The first error the card's driver or the library reported.
     pub fn fault(&self) -> Option<String> {
@@ -264,7 +318,7 @@ impl Renderer {
         let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor { label: None, max_instances: meshes.len() as u32, flags, update_mode });
         for (i, (blas, thing)) in meshes.iter().zip(&scene.things).enumerate() {
             let rows: [f32; 12] = thing.2.transpose().to_cols_array()[..12].try_into().unwrap();
-            tlas[i] = Some(wgpu::TlasInstance::new(blas, rows, i as u32, 0xff, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
+            tlas[i] = Some(wgpu::TlasInstance::new(blas, rows, i as u32, if thing.1.metal < 0.0 { WET } else { SOLID }, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
         }
         let builds: Vec<_> = meshes.iter().zip(&sizes).zip(&objects).map(|((blas, size), o)| wgpu::BlasBuildEntry {
             blas,
@@ -277,7 +331,13 @@ impl Renderer {
         encoder.build_acceleration_structures(&builds, [&tlas]);
         self.queue.submit([encoder.finish()]);
         let materials: Vec<_> = scene.things.iter().map(|t| t.1).collect();
-        World { tlas, vertices: vertex_buffer, indices: index_buffer, objects: self.buffer(bytemuck::cast_slice(&objects), U::STORAGE), materials: self.buffer(bytemuck::cast_slice(&materials), U::STORAGE) }
+        let level = |(m, _, at): &(Mesh, Material, Mat4)| m.vertices.iter().map(|v| at.transform_point3(v.pos).y).sum::<f32>() / m.vertices.len().max(1) as f32;
+        let size = |(m, _, at): &(Mesh, Material, Mat4)| {
+            let (lo, hi) = m.vertices.iter().map(|v| at.transform_point3(v.pos)).fold((Vec3::MAX, Vec3::MIN), |(l, h), p| (l.min(p), h.max(p)));
+            (hi.x - lo.x) * (hi.z - lo.z)
+        };
+        let water_level = scene.things.iter().filter(|t| t.1.metal < 0.0).max_by(|a, b| size(a).total_cmp(&size(b))).map(level);
+        World { water_level, tlas, vertices: vertex_buffer, indices: index_buffer, objects: self.buffer(bytemuck::cast_slice(&objects), U::STORAGE), materials: self.buffer(bytemuck::cast_slice(&materials), U::STORAGE) }
     }
 
     /// Without `denoiser` its buffers stay tiny: they are most of the memory.
@@ -305,11 +365,13 @@ impl Renderer {
         let forward = (scene.look_at - scene.eye).normalize();
         let right = forward.cross(if forward.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y }).normalize();
         let camera = Camera { eye: scene.eye, right: right * scene.tan * t.width as f32 / t.height as f32, up: right.cross(forward) * scene.tan, forward, ..Zeroable::zeroed() };
+        let with_caustics = world.water_level.is_some() && set.flags & FLAG_CAUSTICS != 0 && set.flags & FLAG_WATER != 0;
+        let set = if with_caustics { *set } else { TraceSettings { flags: set.flags & !FLAG_CAUSTICS, ..*set } };
         // SAFETY: twelve plain 4-byte numbers.
-        let set: [u32; 12] = unsafe { std::mem::transmute(*set) };
+        let set: [u32; 12] = unsafe { std::mem::transmute(set) };
         let uniform = self.buffer(bytemuck::bytes_of(&Frame {
             set, eye: camera.eye, frame: t.frame, right: camera.right, width: t.width, up: camera.up, height: t.height, forward,
-            lamps: scene.lamps.len() as u32, to_sun: scene.to_sun.normalize(), centred: denoise as u32, sun: scene.sun, sky: scene.sky, horizon: scene.horizon, ..Zeroable::zeroed()
+            lamps: scene.lamps.len() as u32, to_sun: scene.to_sun.normalize(), centred: denoise as u32, sun: scene.sun, sky: scene.sky, horizon: scene.horizon, water_level: world.water_level.unwrap_or(0.0), water: world.water_level.is_some() as u32, ..Zeroable::zeroed()
         }), U::UNIFORM);
         let none = [Lamp::zeroed()];
         let lamps = self.buffer(bytemuck::cast_slice(if scene.lamps.is_empty() { &none } else { &scene.lamps }), U::STORAGE);
@@ -318,10 +380,20 @@ impl Renderer {
         if denoise {
             encoder.clear_buffer(&t.light, 0, None);
         }
-        let group = self.group(&self.trace, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], &[
+        let all = [
             world.tlas.as_binding(), uniform.as_entire_binding(), world.vertices.as_entire_binding(), world.indices.as_entire_binding(), world.objects.as_entire_binding(),
             world.materials.as_entire_binding(), lamps.as_entire_binding(), t.light.as_entire_binding(), self.shine.as_entire_binding(), t.surface[now].as_entire_binding(),
-        ]);
+            self.caustics.as_entire_binding(), self.caustics.as_entire_binding(),
+        ];
+        if with_caustics {
+            encoder.clear_buffer(&self.caustics, 0, None);
+            let group = self.group(&self.caustics_pass, &[0, 1, 2, 3, 4, 5, 11], &all);
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.caustics_pass);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(CAUSTICS_GRID / 8, CAUSTICS_GRID / 8, 1);
+        }
+        let group = self.group(&self.trace, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], &all);
         self.run(&mut encoder, &self.trace, &group, t);
         t.denoised = None;
         if denoise {

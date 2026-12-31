@@ -71,6 +71,11 @@ options! {
         ReflStrength Float, "Strength", 1, 0, 2, "%.2f", "";
         ReflRoughness Float, "Up to roughness", 0.4, 0, 1, "%.2f", "Rougher surfaces are treated as matt. Wet mud and water are about 0.05 to 0.3, dry ground 0.8 and more. 1: everything.";
     }
+    "Water" false {
+        Water Check, "Real reflection and refraction", 0, 0, 1, "", "Rays go through the game's own waves: the ground is seen through them, bent, and darker with depth. Off: the game's own water.";
+        Caustics Check, "Caustics", 0, 0, 1, "", "The bright net of sunlight on the ground under water, from the waves that are really there.";
+        CausticsRange Float, "Caustics up to", 20, 5, 100, "%.0f m", "Around the camera. Further makes them coarser.";
+    }
     "Denoiser" false {
         Denoiser List(DENOISERS), "Denoiser", 0, 0, 5, "", "Ray Reconstruction needs an RTX card, Ray Regeneration a Radeon RX 9000 and Direct3D 12. RELAX and REBLUR work on any card.";
     }
@@ -166,11 +171,13 @@ pub struct TraceSettings {
     /// Cosine of the sun's angular radius.
     pub sun_cos: f32,
     pub lamp_candidates: u32,
-    pub pad: f32,
+    pub caustics_range: f32,
 }
 pub const FLAG_SUN_SHADOWS: u32 = 1;
 pub const FLAG_LAMP_SHADOWS: u32 = 2;
 pub const FLAG_AMBIENT: u32 = 4;
+pub const FLAG_WATER: u32 = 8;
+pub const FLAG_CAUSTICS: u32 = 16;
 
 /// The shader's settings from any source of values: the live ones, or defaults with a preset on top.
 pub fn trace_settings(v: impl Fn(Id) -> f32) -> TraceSettings {
@@ -178,7 +185,7 @@ pub fn trace_settings(v: impl Fn(Id) -> f32) -> TraceSettings {
     TraceSettings {
         rays: v(Id::RaysPerPixel) as u32,
         bounces: v(Id::Bounces) as u32,
-        flags: flag(Id::SunShadows, FLAG_SUN_SHADOWS) | flag(Id::LampShadows, FLAG_LAMP_SHADOWS) | flag(Id::Ambient, FLAG_AMBIENT),
+        flags: flag(Id::SunShadows, FLAG_SUN_SHADOWS) | flag(Id::LampShadows, FLAG_LAMP_SHADOWS) | flag(Id::Ambient, FLAG_AMBIENT) | flag(Id::Water, FLAG_WATER) | flag(Id::Caustics, FLAG_CAUSTICS),
         ray_distance: v(Id::RayDistance),
         ao_distance: v(Id::AoDistance),
         gi_strength: v(Id::GiStrength),
@@ -187,7 +194,7 @@ pub fn trace_settings(v: impl Fn(Id) -> f32) -> TraceSettings {
         firefly: v(Id::Firefly),
         sun_cos: (v(Id::SunSize) * 0.5).to_radians().cos(),
         lamp_candidates: v(Id::LampCandidates) as u32,
-        pad: 0.0,
+        caustics_range: v(Id::CausticsRange),
     }
 }
 pub fn preset_value(p: &Preset, id: Id) -> f32 {
@@ -212,6 +219,7 @@ mod tests {
     #[test]
     fn nothing_changes_the_picture_until_switched_on() {
         assert_eq!(OPTIONS[Id::RtDevice as usize].default, 0.0);
+        assert_eq!(OPTIONS[Id::Water as usize].default + OPTIONS[Id::Caustics as usize].default, 0.0);
         assert_eq!(OPTIONS[Id::RayTracing as usize].default, 0.0);
     }
     #[test]

@@ -15,6 +15,9 @@ fn main() {
     if std::env::args().nth(2).is_some_and(|a| a == "denoiser") {
         return denoiser(&lab, (w, h), &dir);
     }
+    if std::env::args().nth(2).is_some_and(|a| a == "water") {
+        return water(&lab, (w, h), &dir);
+    }
     let mut sheet = image::RgbImage::new(w * 2, h * 2);
     for (i, p) in claude_tracing::settings::PRESETS.iter().enumerate() {
         let t = std::time::Instant::now();
@@ -52,4 +55,23 @@ fn denoiser(lab: &Lab, (w, h): (u32, u32), dir: &std::path::Path) {
         }
     }
     sheet.save(dir.join("denoiser.png")).unwrap();
+}
+/// The pond without real water, with it, with caustics too, and that denoised from one ray per pixel.
+fn water(lab: &Lab, (w, h): (u32, u32), dir: &std::path::Path) {
+    use claude_tracing::settings::{FLAG_CAUSTICS, FLAG_WATER, TraceSettings};
+    let (p, s) = (TraceSettings { rays: 1, ..preset("Balanced") }, pond());
+    let with = |f| TraceSettings { flags: p.flags | f, caustics_range: 8., ..p };
+    let world = lab.world(&s);
+    let mut sheet = image::RgbImage::new(w * 2, h * 2);
+    for (i, (set, frames, denoise)) in [(with(0), 12, false), (with(FLAG_WATER), 12, false), (with(FLAG_WATER | FLAG_CAUSTICS), 12, false), (with(FLAG_WATER | FLAG_CAUSTICS), 12, true)].into_iter().enumerate() {
+        let mut t = lab.target(w, h, denoise);
+        for _ in 0..frames {
+            lab.frame(&world, &s, &set, &mut t, denoise);
+            lab.wait();
+        }
+        for (n, c) in lab.read(&t).iter().enumerate() {
+            sheet.put_pixel(n as u32 % w + (i as u32 % 2) * w, n as u32 / w + (i as u32 / 2) * h, colour(*c));
+        }
+    }
+    sheet.save(dir.join("water.png")).unwrap();
 }

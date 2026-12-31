@@ -20,6 +20,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update && rustup default stable && rustc --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            framework/target
+          key: framework-${{ hashFiles('framework/Cargo.lock') }}
       - name: Add-on tests and build
         run: cargo test --release && cargo build --release
       - name: Shader compiler and software card
@@ -33,17 +39,20 @@ jobs:
         run: |
           pacman="/c/msys64/usr/bin/pacman"
           "$pacman" -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-mesa mingw-w64-ucrt-x86_64-vulkan-loader > pacman.log 2>&1 || { tail -20 pacman.log; exit 1; }
-          ls /c/msys64/ucrt64/bin | grep -iE 'vulkan' ; ls /c/msys64/ucrt64/share/vulkan/icd.d
+          # As a driver's installer does it: the loader ignores VK_DRIVER_FILES for administrators, which this account is.
+          json="$(cygpath -w "$(ls /c/msys64/ucrt64/share/vulkan/icd.d/lvp* | head -1)")"
+          cat "$json"
+          MSYS_NO_PATHCONV=1 reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$json" /t REG_DWORD /d 0 /f
       - name: Build the tests
         run: |
           cargo build --release -p lab --tests --bins
           warp="$(find sdk -ipath '*x64*' -name d3d10warp.dll | head -1)"
           # Windows takes the copy next to the program before its own older one.
-          find target/release \( -name 'physics-*.exe' -o -name 'denoiser-*.exe' -o -name 'windows-*.exe' -o -name 'lab.exe' -o -name 'claudetracing-check.exe' \) | while read -r exe; do cp "$warp" "$(dirname "$exe")/"; done
+          find target/release \( -name 'physics-*.exe' -o -name 'denoiser-*.exe' -o -name 'water-*.exe' -o -name 'windows-*.exe' -o -name 'lab.exe' -o -name 'claudetracing-check.exe' \) | while read -r exe; do cp "$warp" "$(dirname "$exe")/"; done
           echo "LAB_DXC=$(cygpath -w "$(find "$PWD/sdk" -ipath '*x64*' -name dxcompiler.dll | head -1)")" >> "$GITHUB_ENV"
           echo "LAB_API=dx12" >> "$GITHUB_ENV"
       - name: Path tracer and denoiser on Direct3D 12
-        run: cargo test --release -p lab --test physics --test denoiser --test shader_info -- --nocapture --test-threads=2
+        run: cargo test --release -p lab --test physics --test denoiser --test shader_info --test water -- --nocapture --test-threads=2
       - name: In the part of the game, Direct3D 12
         run: cargo test --release -p lab --test windows on_the_games -- --nocapture
       - name: In the part of the game, Vulkan through the hook
@@ -51,12 +60,11 @@ jobs:
           LAB_VULKAN: 1
         run: |
           export PATH="$PATH:/c/msys64/ucrt64/bin"
-          export VK_DRIVER_FILES="$(cygpath -w "$(ls /c/msys64/ucrt64/share/vulkan/icd.d/lvp* | head -1)")"
+          export VK_LOADER_DEBUG=error,warn
           cargo test --release -p lab --test windows through_the_hook -- --nocapture
       - name: The check program, as on a PC
         run: |
           export PATH="$PATH:/c/msys64/ucrt64/bin"
-          export VK_DRIVER_FILES="$(cygpath -w "$(ls /c/msys64/ucrt64/share/vulkan/icd.d/lvp* | head -1)")"
           target/release/claudetracing-check.exe 320 180
       - name: Pack
         if: always()

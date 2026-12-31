@@ -279,7 +279,7 @@ fn the_add_on_in_a_game() {
     send!(DESTROY_SWAPCHAIN, (Obj, bool), swapchain, true);
     frame(false, None); // it can't start again: the stand-in has only one device to give
     println!("{}", said());
-    assert!(!settings::on(settings::Id::RayTracing) || cfg!(windows));
+    assert!(!settings::on(settings::Id::RayTracing));
     send!(DESTROY_RESOURCE, (Obj, u64), device, raw(&meshes));
     send!(DESTROY_COMMAND_LIST, (Obj), list);
     send!(DESTROY_DEVICE, (Obj), device);

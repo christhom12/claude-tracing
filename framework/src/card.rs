@@ -12,6 +12,7 @@ use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
 
 thread_local! { static OURS: Cell<bool> = const { Cell::new(false) }; }
@@ -104,14 +105,17 @@ pub fn status() -> (Option<f32>, String) {
 }
 
 static STAND_IN: Mutex<Option<(Renderer, String)>> = Mutex::new(None);
+/// The game is made up: it has no device of its own to fall back on.
+static MADE_UP: AtomicBool = AtomicBool::new(false);
 pub fn stand_in(r: Renderer, name: String) {
+    MADE_UP.store(true, Relaxed);
     *STAND_IN.lock().unwrap_or_else(|e| e.into_inner()) = Some((r, name));
 }
 /// For the traced light: only on the game's own device, since it uses the game's own things.
 fn game_renderer(device: Obj, queue: Obj, dir: &Path) -> Result<(Renderer, String), String> {
     match STAND_IN.lock().unwrap_or_else(|e| e.into_inner()).take() {
         Some(r) => Ok(r),
-        None if cfg!(windows) => renderer(device, queue, dir),
+        None if cfg!(windows) && !MADE_UP.load(Relaxed) => renderer(device, queue, dir),
         None => Err("there is no game here".into()),
     }
 }

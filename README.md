@@ -9,8 +9,9 @@ lighting, so the game's tonemapping, HUD and effects stay as they are. Nothing i
 | [far-cry-6](far-cry-6/) | Far Cry 6 | Direct3D 12 | **1.0 beta** | `ctfc61.0-beta.zip` under Releases |
 | [no-mans-sky](no-mans-sky/) | No Man's Sky | Vulkan | **0.8 alpha**: early; not every part has been seen working in the game yet | `claudetracingnms0.8.addon64` under Releases |
 | [far-cry-3](far-cry-3/) | Far Cry 3 | Direct3D 11 (32-bit) | **work in progress**: the framework is built, not yet run in the game | none yet |
+| [framework](framework/) | Any DX12 or Vulkan game; first: Red Dead Redemption 2 | Direct3D 12, Vulkan | **work in progress**, in Rust: memory log and frame capture built, not yet run in a game; path tracer works offline | none yet |
 
-All three share one design and one settings layout: a "Claude Tracing" window in ReShade's overlay,
+They share one design and one settings layout: a "Claude Tracing" window in ReShade's overlay,
 every effect off until you switch it on, one table of options saved in `ReShade.ini`, and a reset button.
 
 ## What the mods trace

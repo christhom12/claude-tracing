@@ -1,0 +1,15 @@
+[package]
+name = "lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Runs the path tracer without a game, on any Vulkan card with ray queries or on Mesa's software driver"
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+claude-tracing = { path = ".." }
+glam = { version = "0.30", features = ["bytemuck"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+naga = { version = "31", features = ["wgsl-in", "hlsl-out", "spv-out"] }
+pollster = "0.4"
+wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"] }

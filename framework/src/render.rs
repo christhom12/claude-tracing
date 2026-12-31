@@ -1,0 +1,367 @@
+//! The path tracer on a graphics card: scenes, acceleration structures, passes. It works on any `wgpu` device: one of its
+//! own (the lab, the PC check) or the game's (device.rs), so what is tested without a game is what runs in it.
+use crate::settings::TraceSettings;
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3, vec3};
+use wgpu::util::DeviceExt;
+use wgpu::{BufferUsages as U, Device, Queue};
+
+pub const TRACE: &str = include_str!("../shaders/trace.wgsl");
+pub const DENOISE: &str = include_str!("../shaders/denoise.wgsl");
+pub const FEATURES: wgpu::Features = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Material {
+    pub albedo: Vec3,
+    pub roughness: f32,
+    pub glow: Vec3,
+    pub metal: f32,
+}
+pub fn matt(albedo: Vec3) -> Material {
+    Material { albedo, roughness: 1.0, glow: Vec3::ZERO, metal: 0.0 }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Lamp {
+    pub pos: Vec3,
+    pub radius: f32,
+    pub power: Vec3,
+    pub pad: f32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Vertex {
+    pos: Vec3,
+    pad0: f32,
+    normal: Vec3,
+    pad1: f32,
+}
+
+#[derive(Default, Clone)]
+pub struct Mesh {
+    vertices: Vec<Vertex>,
+    indices: Vec<u32>,
+}
+impl Mesh {
+    /// A rectangle: `a` and `b` are half its sides, it faces a x b.
+    pub fn quad(mut self, center: Vec3, a: Vec3, b: Vec3) -> Self {
+        let first = self.vertices.len() as u32;
+        let normal = a.cross(b).normalize();
+        self.vertices.extend([-a - b, a - b, a + b, b - a].map(|o| Vertex { pos: center + o, normal, pad0: 0., pad1: 0. }));
+        self.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+        self
+    }
+    pub fn block(self, c: Vec3, half: Vec3) -> Self {
+        let (x, y, z) = (Vec3::X * half.x, Vec3::Y * half.y, Vec3::Z * half.z);
+        self.quad(c + x, y, z).quad(c - x, z, y).quad(c + y, z, x).quad(c - y, x, z).quad(c + z, x, y).quad(c - z, y, x)
+    }
+    pub fn ball(mut self, c: Vec3, radius: f32) -> Self {
+        const N: u32 = 48;
+        let first = self.vertices.len() as u32;
+        for i in 0..=N {
+            for j in 0..=2 * N {
+                let (t, p) = (i as f32 / N as f32 * std::f32::consts::PI, j as f32 / N as f32 * std::f32::consts::PI);
+                let normal = Vec3::new(t.sin() * p.cos(), t.cos(), t.sin() * p.sin());
+                self.vertices.push(Vertex { pos: c + normal * radius, normal, pad0: 0., pad1: 0. });
+                if i < N && j < 2 * N {
+                    let (a, b) = (first + i * (2 * N + 1) + j, first + (i + 1) * (2 * N + 1) + j);
+                    self.indices.extend([a, a + 1, b, a + 1, b + 1, b]);
+                }
+            }
+        }
+        self
+    }
+}
+
+pub struct Scene {
+    pub things: Vec<(Mesh, Material, Mat4)>,
+    pub lamps: Vec<Lamp>,
+    pub eye: Vec3,
+    pub look_at: Vec3,
+    /// Half the vertical view, as a tangent.
+    pub tan: f32,
+    pub to_sun: Vec3,
+    pub sun: Vec3,
+    pub sky: Vec3,
+    pub horizon: Vec3,
+}
+impl Scene {
+    pub fn dark(eye: Vec3, look_at: Vec3) -> Self {
+        Self { things: vec![], lamps: vec![], eye, look_at, tan: 0.5, to_sun: Vec3::Y, sun: Vec3::ZERO, sky: Vec3::ZERO, horizon: Vec3::ZERO }
+    }
+    pub fn with(mut self, mesh: Mesh, m: Material) -> Self {
+        self.things.push((mesh, m, Mat4::IDENTITY));
+        self
+    }
+    pub fn sky(mut self, c: Vec3) -> Self {
+        (self.sky, self.horizon) = (c, c);
+        self
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Frame {
+    set: [u32; 12],
+    eye: Vec3,
+    frame: u32,
+    right: Vec3,
+    width: u32,
+    up: Vec3,
+    height: u32,
+    forward: Vec3,
+    lamps: u32,
+    to_sun: Vec3,
+    /// 1: rays through the middle of each pixel, for the denoiser. 0: spread over it, which smooths edges.
+    centred: u32,
+    sun: Vec3,
+    pad1: f32,
+    sky: Vec3,
+    pad2: f32,
+    horizon: Vec3,
+    pad3: f32,
+}
+
+
+/// A made-up yard with a bit of everything: dry and wet ground, a puddle, painted and metal things, an open shed, a lamp.
+pub fn yard() -> Scene {
+    let ground = |r| Material { roughness: r, ..matt(vec3(0.30, 0.21, 0.14)) };
+    let mut s = Scene::dark(vec3(-7.5, 3.2, 9.5), vec3(0.3, 1.1, -0.5))
+        .with(Mesh::default().quad(vec3(0., 0., 0.), Vec3::Z * 60., Vec3::X * 60.), ground(0.95))
+        .with(Mesh::default().quad(vec3(-3.2, 0.01, 4.2), Vec3::Z * 1.7, Vec3::X * 2.6), ground(0.22)) // wet mud
+        .with(Mesh::default().quad(vec3(1.6, 0.02, 4.0), Vec3::Z * 1.4, Vec3::X * 1.6), Material { roughness: 0.03, ..matt(vec3(0.02, 0.03, 0.03)) }) // puddle
+        .with(Mesh::default().block(vec3(-2.6, 1.5, -2.), vec3(0.1, 1.5, 2.)), matt(vec3(0.75, 0.10, 0.07))) // the shed: red wall, pale back, roof
+        .with(Mesh::default().block(vec3(0., 1.5, -4.), vec3(2.7, 1.5, 0.1)), matt(vec3(0.75, 0.72, 0.65)))
+        .with(Mesh::default().block(vec3(2.6, 1.5, -2.), vec3(0.1, 1.5, 2.)), matt(vec3(0.12, 0.35, 0.60)))
+        .with(Mesh::default().block(vec3(0., 3.1, -2.), vec3(2.9, 0.1, 2.3)), matt(vec3(0.45, 0.33, 0.22)))
+        .with(Mesh::default().ball(vec3(-0.9, 0.7, -1.6), 0.7), matt(vec3(0.8, 0.8, 0.78)))
+        .with(Mesh::default().ball(vec3(4.3, 0.8, 0.6), 0.8), Material { roughness: 0.12, metal: 1.0, ..matt(vec3(0.95, 0.70, 0.42)) })
+        .with(Mesh::default().ball(vec3(1.3, 1.9, -2.2), 0.16), Material { glow: vec3(14., 8., 3.), ..matt(Vec3::ZERO) });
+    let post = Mesh::default().block(Vec3::ZERO, Vec3::ONE);
+    for i in 0..5 {
+        s.things.push((post.clone(), matt(vec3(0.42, 0.30, 0.2)), Mat4::from_translation(vec3(4.2 + i as f32 * 1.4, 0.7, -3.4)) * Mat4::from_scale(vec3(0.08, 0.7, 0.08))));
+    }
+    s.lamps.push(Lamp { pos: vec3(1.3, 1.9, -2.2), radius: 0.2, power: vec3(5., 2.8, 1.1), pad: 0. });
+    (s.to_sun, s.sun, s.sky, s.horizon) = (vec3(-0.75, 0.5, 0.55), vec3(7.5, 5.8, 4.0), vec3(0.22, 0.38, 0.75), vec3(0.85, 0.75, 0.65));
+    s
+}
+
+/// A scene on the card.
+pub struct World {
+    tlas: wgpu::Tlas,
+    // The structures are kept by the tlas; the buffers by the bind groups made from them.
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    objects: wgpu::Buffer,
+    materials: wgpu::Buffer,
+}
+
+/// The picture's buffers, with what the denoiser keeps from frame to frame.
+pub struct Target {
+    pub width: u32,
+    pub height: u32,
+    /// Sum of the light and the number of frames in it.
+    light: wgpu::Buffer,
+    /// First hit: distance, normal, albedo, roughness, glow.
+    surface: [wgpu::Buffer; 2],
+    history: [wgpu::Buffer; 2],
+    filter: [wgpu::Buffer; 2],
+    pub frame: u32,
+    /// The camera of the frame before.
+    before: Option<Camera>,
+    denoised: Option<usize>,
+}
+/// Bytes per pixel of a `Target`: 16 for the light, twice 48 and 48 and 32 for the denoiser.
+const PIXEL: [u64; 4] = [16, 48, 48, 32];
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, PartialEq)]
+struct Camera {
+    eye: Vec3,
+    pad0: f32,
+    right: Vec3,
+    pad1: f32,
+    up: Vec3,
+    pad2: f32,
+    forward: Vec3,
+    pad3: f32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Filter {
+    now: Camera,
+    before: Camera,
+    width: u32,
+    height: u32,
+    /// Distance between the pixels a blur looks at; 0 is the pass over time.
+    step: u32,
+    frames: f32,
+    first: u32,
+    pad: [u32; 3],
+}
+
+pub struct Renderer {
+    pub device: Device,
+    pub queue: Queue,
+    trace: wgpu::ComputePipeline,
+    over_time: wgpu::ComputePipeline,
+    blur: wgpu::ComputePipeline,
+    shine: wgpu::Buffer,
+}
+
+impl Renderer {
+    pub fn new(device: Device, queue: Queue) -> Self {
+        let make = |name, code: &str, entry| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name), source: wgpu::ShaderSource::Wgsl(code.into()) });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name), layout: None, module: &module, entry_point: Some(entry), compilation_options: Default::default(), cache: None,
+            })
+        };
+        let (trace, over_time, blur) = (make("trace", TRACE, "main"), make("over time", DENOISE, "over_time"), make("blur", DENOISE, "blur"));
+        let shine = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("shine"), contents: bytemuck::cast_slice(&crate::shine::table()), usage: U::STORAGE });
+        Self { trace, over_time, blur, shine, device, queue }
+    }
+    fn buffer(&self, data: &[u8], usage: U) -> wgpu::Buffer {
+        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: data, usage })
+    }
+
+    pub fn world(&self, scene: &Scene) -> World {
+        let (mut vertices, mut indices, mut objects) = (vec![], vec![], vec![]);
+        for (i, (m, _, _)) in scene.things.iter().enumerate() {
+            objects.push([indices.len() as u32, vertices.len() as u32, i as u32, 0]);
+            vertices.extend_from_slice(&m.vertices);
+            indices.extend_from_slice(&m.indices);
+        }
+        let vertex_buffer = self.buffer(bytemuck::cast_slice(&vertices), U::STORAGE | U::BLAS_INPUT);
+        let index_buffer = self.buffer(bytemuck::cast_slice(&indices), U::STORAGE | U::BLAS_INPUT);
+        let flags = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE;
+        let update_mode = wgpu::AccelerationStructureUpdateMode::Build;
+        let sizes: Vec<_> = scene.things.iter().map(|(m, _, _)| wgpu::BlasTriangleGeometrySizeDescriptor {
+            vertex_format: wgpu::VertexFormat::Float32x3, vertex_count: m.vertices.len() as u32,
+            index_format: Some(wgpu::IndexFormat::Uint32), index_count: Some(m.indices.len() as u32), flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+        }).collect();
+        let meshes: Vec<_> = sizes.iter().map(|s| self.device.create_blas(
+            &wgpu::CreateBlasDescriptor { label: None, flags, update_mode }, wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![s.clone()] },
+        )).collect();
+        let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor { label: None, max_instances: meshes.len() as u32, flags, update_mode });
+        for (i, (blas, thing)) in meshes.iter().zip(&scene.things).enumerate() {
+            let rows: [f32; 12] = thing.2.transpose().to_cols_array()[..12].try_into().unwrap();
+            tlas[i] = Some(wgpu::TlasInstance::new(blas, rows, i as u32, 0xff, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
+        }
+        let builds: Vec<_> = meshes.iter().zip(&sizes).zip(&objects).map(|((blas, size), o)| wgpu::BlasBuildEntry {
+            blas,
+            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
+                size, vertex_buffer: &vertex_buffer, first_vertex: o[1], vertex_stride: size_of::<Vertex>() as u64,
+                index_buffer: Some(&index_buffer), first_index: Some(o[0]), transform_buffer: None, transform_buffer_offset: None,
+            }]),
+        }).collect();
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.build_acceleration_structures(&builds, [&tlas]);
+        self.queue.submit([encoder.finish()]);
+        let materials: Vec<_> = scene.things.iter().map(|t| t.1).collect();
+        World { tlas, vertices: vertex_buffer, indices: index_buffer, objects: self.buffer(bytemuck::cast_slice(&objects), U::STORAGE), materials: self.buffer(bytemuck::cast_slice(&materials), U::STORAGE) }
+    }
+
+    /// Without `denoiser` its buffers stay tiny: they are most of the memory.
+    pub fn target(&self, width: u32, height: u32, denoiser: bool) -> Target {
+        let n = (width * height) as u64;
+        let make = |bytes: u64| self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes.max(64), usage: U::STORAGE | U::COPY_SRC | U::COPY_DST, mapped_at_creation: false });
+        let two = |bytes: u64| [(); 2].map(|_| make(if denoiser { n * bytes } else { 0 }));
+        Target { width, height, light: make(n * PIXEL[0]), surface: two(PIXEL[1]), history: two(PIXEL[2]), filter: two(PIXEL[3]), frame: 0, before: None, denoised: None }
+    }
+    pub fn target_bytes(width: u32, height: u32, denoiser: bool) -> u64 {
+        (width * height) as u64 * (PIXEL[0] + if denoiser { 2 * (PIXEL[1] + PIXEL[2] + PIXEL[3]) } else { 0 })
+    }
+
+    /// `numbers`: the bindings the pass uses. It may only be given those.
+    fn group(&self, pipeline: &wgpu::ComputePipeline, numbers: &[u32], resources: &[wgpu::BindingResource]) -> wgpu::BindGroup {
+        let entries: Vec<_> = numbers.iter().map(|&n| wgpu::BindGroupEntry { binding: n, resource: resources[n as usize].clone() }).collect();
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries: &entries })
+    }
+    fn run(&self, encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, t: &Target) {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.dispatch_workgroups(t.width.div_ceil(8), t.height.div_ceil(8), 1);
+    }
+
+    /// Traces one frame. With `denoise` it is cleaned up with the frames before, otherwise added to them.
+    /// The lamps and the camera are the scene's of now; its things are those of `world`.
+    pub fn frame(&self, world: &World, scene: &Scene, set: &TraceSettings, t: &mut Target, denoise: bool) {
+        let forward = (scene.look_at - scene.eye).normalize();
+        let right = forward.cross(if forward.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y }).normalize();
+        let camera = Camera { eye: scene.eye, right: right * scene.tan * t.width as f32 / t.height as f32, up: right.cross(forward) * scene.tan, forward, ..Zeroable::zeroed() };
+        // SAFETY: twelve plain 4-byte numbers.
+        let set: [u32; 12] = unsafe { std::mem::transmute(*set) };
+        let uniform = self.buffer(bytemuck::bytes_of(&Frame {
+            set, eye: camera.eye, frame: t.frame, right: camera.right, width: t.width, up: camera.up, height: t.height, forward,
+            lamps: scene.lamps.len() as u32, to_sun: scene.to_sun.normalize(), centred: denoise as u32, sun: scene.sun, sky: scene.sky, horizon: scene.horizon, ..Zeroable::zeroed()
+        }), U::UNIFORM);
+        let none = [Lamp::zeroed()];
+        let lamps = self.buffer(bytemuck::cast_slice(if scene.lamps.is_empty() { &none } else { &scene.lamps }), U::STORAGE);
+        let (now, old) = (t.frame as usize % 2, (t.frame as usize + 1) % 2);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        if denoise {
+            encoder.clear_buffer(&t.light, 0, None);
+        }
+        let group = self.group(&self.trace, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], &[
+            world.tlas.as_binding(), uniform.as_entire_binding(), world.vertices.as_entire_binding(), world.indices.as_entire_binding(), world.objects.as_entire_binding(),
+            world.materials.as_entire_binding(), lamps.as_entire_binding(), t.light.as_entire_binding(), self.shine.as_entire_binding(), t.surface[now].as_entire_binding(),
+        ]);
+        self.run(&mut encoder, &self.trace, &group, t);
+        t.denoised = None;
+        if denoise {
+            let first = t.before.is_none() as u32;
+            let filter = |step| self.buffer(bytemuck::bytes_of(&Filter { now: camera, before: t.before.unwrap_or(camera), width: t.width, height: t.height, step, frames: 32.0, first, pad: [0; 3] }), U::UNIFORM);
+            let all = |pipeline, numbers: &[u32], step, from: &wgpu::Buffer, to: &wgpu::Buffer| self.group(pipeline, numbers, &[
+                filter(step).as_entire_binding(), t.light.as_entire_binding(), t.surface[now].as_entire_binding(), t.surface[old].as_entire_binding(),
+                t.history[old].as_entire_binding(), t.history[now].as_entire_binding(), from.as_entire_binding(), to.as_entire_binding(),
+            ]);
+            self.run(&mut encoder, &self.over_time, &all(&self.over_time, &[0, 1, 2, 3, 4, 5, 7], 0, &t.filter[1], &t.filter[0]), t);
+            const STEPS: [u32; 5] = [1, 2, 4, 8, 16];
+            for (i, step) in STEPS.into_iter().enumerate() {
+                self.run(&mut encoder, &self.blur, &all(&self.blur, &[0, 2, 5, 6, 7], step, &t.filter[i % 2], &t.filter[(i + 1) % 2]), t);
+            }
+            t.denoised = Some(STEPS.len() % 2);
+        }
+        self.queue.submit([encoder.finish()]);
+        (t.before, t.frame) = (Some(camera), t.frame + 1);
+    }
+    pub fn wait(&self) {
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
+    /// The light at each pixel, denoised if the frame was.
+    pub fn read(&self, t: &Target) -> Vec<Vec3> {
+        let (from, stride) = t.denoised.map_or((&t.light, 4), |i| (&t.filter[i], 8));
+        self.read_back(from, stride)
+    }
+    /// The light as traced.
+    pub fn read_traced(&self, t: &Target) -> Vec<Vec3> {
+        self.read_back(&t.light, 4)
+    }
+    fn read_back(&self, from: &wgpu::Buffer, stride: usize) -> Vec<Vec3> {
+        let size = from.size();
+        let back = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: U::MAP_READ | U::COPY_DST, mapped_at_creation: false });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(from, 0, &back, 0, size);
+        self.queue.submit([encoder.finish()]);
+        back.slice(..).map_async(wgpu::MapMode::Read, |_| ());
+        self.wait();
+        let Ok(data) = back.slice(..).get_mapped_range() else { return vec![] };
+        // Light: a sum and its count. Denoised: the finished light, then what the filter keeps.
+        let pixels = bytemuck::cast_slice::<u8, f32>(&data);
+        pixels.chunks_exact(stride).map(|p| Vec3::new(p[0], p[1], p[2]) / if stride == 4 { p[3] } else { 1.0 }).collect()
+    }
+
+    /// The average light at each pixel after `frames` frames.
+    pub fn render(&self, scene: &Scene, set: &TraceSettings, (width, height): (u32, u32), frames: u32) -> Vec<Vec3> {
+        let (world, mut t) = (self.world(scene), self.target(width, height, false));
+        for _ in 0..frames {
+            self.frame(&world, scene, set, &mut t, false);
+            self.wait();
+        }
+        self.read(&t)
+    }
+}

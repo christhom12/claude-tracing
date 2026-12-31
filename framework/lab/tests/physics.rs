@@ -166,7 +166,9 @@ fn far_from_the_origin_nothing_shades_itself() {
 
 #[test]
 fn translates_for_both_apis() {
-    let (spv, hlsl) = translate();
-    assert_eq!(spv[0], 0x0723_0203);
-    assert!(hlsl.contains("RayQuery") && hlsl.contains("[numthreads(8, 8, 1)]"));
+    for code in [TRACE, DENOISE] {
+        let (spv, hlsl) = translate(code);
+        assert_eq!(spv[0], 0x0723_0203);
+        assert_eq!(hlsl.contains("RayQuery"), code == TRACE);
+    }
 }

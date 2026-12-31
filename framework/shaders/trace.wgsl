@@ -14,7 +14,7 @@ struct Frame {
     right: vec3f, width: u32,
     up: vec3f, height: u32,
     forward: vec3f, lamps: u32,
-    to_sun: vec3f, pad0: f32,
+    to_sun: vec3f, centred: u32,
     sun: vec3f, pad1: f32,       // light on a surface that faces the sun
     sky: vec3f, pad2: f32,       // overhead
     horizon: vec3f, pad3: f32,
@@ -22,6 +22,7 @@ struct Frame {
 struct Vertex { pos: vec3f, pad0: f32, normal: vec3f, pad1: f32 }
 struct Object { first_index: u32, first_vertex: u32, material: u32, pad: u32 }
 struct Material { albedo: vec3f, roughness: f32, glow: vec3f, metal: f32 }
+struct FirstHit { normal: vec3f, dist: f32, albedo: vec3f, roughness: f32, glow: vec3f, pad: f32 }   // as in denoise.wgsl
 struct Lamp { pos: vec3f, radius: f32, power: vec3f, pad: f32 }
 
 @group(0) @binding(0) var world: acceleration_structure;
@@ -33,6 +34,7 @@ struct Lamp { pos: vec3f, radius: f32, power: vec3f, pad: f32 }
 @group(0) @binding(6) var<storage, read> lamps: array<Lamp>;
 @group(0) @binding(7) var<storage, read_write> light: array<vec4f>;
 @group(0) @binding(8) var<storage, read> shine_table: array<vec2f>;
+@group(0) @binding(9) var<storage, read_write> first_hits: array<FirstHit>;   // only written for the denoiser
 
 const PI = 3.14159265;
 const SHINE_SIZE = 32u;   // SIZE in src/shine.rs
@@ -41,6 +43,8 @@ const LAMP_SHADOWS = 2u;
 const AMBIENT = 4u;
 
 var<private> seed: u32;
+var<private> first: Hit;
+var<private> first_dist: f32;
 fn random() -> f32 {   // PCG
     seed = seed * 747796405u + 2891336453u;
     let w = ((seed >> ((seed >> 28u) + 4u)) ^ seed) * 277803737u;
@@ -201,6 +205,7 @@ fn path(from_pos: vec3f, first_dir: vec3f) -> vec3f {
     var sum = vec3f(0.0);
     for (var bounce = 0u; bounce <= f.cfg.bounces; bounce++) {
         let h = trace(pos, dir);
+        if (bounce == 0u) { first = h; first_dist = distance(pos, h.pos); }
         if (!h.found) { return sum + held(carry * sky(dir), bounce); }
         let m = materials[h.material];
         let s = surface(m);
@@ -265,8 +270,20 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     random();
     var sum = vec3f(0.0);
     for (var i = 0u; i < f.cfg.rays; i++) {
-        let p = (vec2f(id.xy) + vec2f(random(), random())) / vec2f(f32(f.width), f32(f.height)) * 2.0 - 1.0;
+        let p = (vec2f(id.xy) + select(vec2f(random(), random()), vec2f(0.5), f.centred != 0u)) / vec2f(f32(f.width), f32(f.height)) * 2.0 - 1.0;
         sum += path(f.eye, normalize(f.forward + p.x * f.right - p.y * f.up));
     }
     light[at] += vec4f(sum / f32(f.cfg.rays), 1.0);
+    if (f.centred != 0u) {
+        var o: FirstHit;   // the sky: all zero, and clean as it is
+        if (first.found) {
+            let m = materials[first.material];
+            let s = surface(m);
+            let v = -normalize(first.pos - f.eye);
+            var gives = s.albedo;   // of the light that arrives, how much is seen: blurring without it keeps patterns sharp
+            if (s.shiny) { let sh = shine(s, dot(first.normal, v)); gives = s.albedo * (1.0 - sh) + sh; }
+            o = FirstHit(first.normal, first_dist, max(gives, vec3f(0.001)), select(1.0, m.roughness, s.shiny), m.glow, 0.0);
+        }
+        first_hits[at] = o;
+    }
 }

@@ -14,6 +14,8 @@ isn't copied or decompiled, and its simulation, scripts and streaming stay its o
 - [ ] Singularity OS (a Bazzite fork, so Linux) on the test PC: through Proton. Its system files are read-only, so ReShade
       and the add-on go in the game's folder and its Proton prefix. First check: does ReShade's overlay open?
 - [ ] Captures: outdoors by day; at night with lamps; in fog; at water; in mud and in snow; indoors.
+- [ ] Captures of the other screens: a cutscene (one near a cut), the map, the journal, the satchel, the weapon wheel, the
+      pause menu, a shop's catalogue, photo mode, a loading screen, the view through a scope.
 - [ ] **The memory problem** (16 GB full with one debanding effect): the same ride of ten minutes, (a) with no ReShade
       effect, (b) with debanding alone. Compare the `[mem]` and `[leak?]` lines. If "not from the game" grows only in
       (b), it is ReShade's side; if one kind of the game's own textures grows, it is the game's reaction to it.
@@ -41,6 +43,10 @@ look, and saves the memory a second set of buffers would take.
 - [ ] Water: the game's waves as drawn; traced reflections, refraction and caustics. First find out whether the game
       draws caustics of its own, so they aren't there twice.
 - [ ] Volumetrics: the game's own ray march, density and colour, with traced shadows and bounce light in it.
+
+- [ ] **Cutscenes, menus, map, journal** (`moment.rs`, tested without the game): tracing pauses when there is no world in the
+      picture and comes back by itself; what the denoiser remembers is dropped at each cut of the camera; the HUD is never
+      touched. From the captures: which signs tell RDR2's screens apart. A paused world behind a menu keeps its light.
 
 ## 4. Picture
 - [ ] Denoisers: RELAX, REBLUR (NRD, any card), DLSS Ray Reconstruction (RTX), FSR Ray Regeneration (RX 9000, Direct3D 12).

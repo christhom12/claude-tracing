@@ -4,13 +4,17 @@ pub mod budget;
 pub mod camera;
 pub mod capture;
 pub mod denoiser;
+pub mod device;
 pub mod hardware;
 mod imgui;
 pub mod memory;
+pub mod moment;
 pub mod profile;
+pub mod render;
 pub mod reshade;
 pub mod settings;
 pub mod shine;
+pub mod vulkan;
 pub mod world;
 
 use capture::{MeshKey, Pass, Resources, Shaders};
